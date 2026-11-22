@@ -12,7 +12,7 @@ python run_m1.py              # M1: gate, ECM, valid tests, race      -> results
 python run_backtest.py        # VaR backtest RW vs M0 vs M1            -> results/backtest/ (about 10 s; --report for the text)
 python run_density.py         # predictive-density validation RW vs M0 vs M1 -> results/density/ (a few seconds)
 python run_evt.py             # EVT tail validation of the M0 / M1 residuals  -> results/evt/ (about 1 min; --fast for 15 s)
-python run_validation.py      # size and power of the tests on simulated data -> results/validation/ (about 15 min; --fast for 3 min)
+python run_validation.py      # size and power of the tests on simulated data -> results/validation/ (prints its own time estimate; --fast ~10 s)
 python check_data.py          # health check of the three data files (exit code 1 on any FAIL)
 python -m pytest              # all tests
 ```
@@ -36,6 +36,7 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
 | `ssef/backtest.py` | VaR backtest (Proposal 4.7): 95/99% VaR of the SORA level from RW/M0/M1 (normal, historical, EVT-GPD tails), Kupiec, Christoffersen, tick-loss head-to-head (Giacomini-White), power |
 | `ssef/density.py` | Predictive-density validation (Proposal 4.7): PIT of the VaR backtest's predictive distributions, KS, Berkowitz, bias / width / serial dependence / clustering, tail shares |
 | `ssef/evt.py` | EVT validation (Proposal 4.6): mean-excess plot, GPD fit by threshold with bootstrap KS, threshold rule, M0 vs M1 tail difference, episode concentration |
+| `ssef/fast_boot.py` | The bootstrap tests of `nested.py` with the same numbers (tested) about 5-7x faster: the B pseudo-samples are generated together |
 | `ssef/validate_tests.py` | Validation of the validation: size and power of the classical / HAC / bootstrap F tests, Engle-Granger, the ECM bootstrap gate and CUSUM on simulated data with known truth (spurious, M0, M0 + level shift, M1 with chosen beta1 and speed) |
 | `ssef/noise.py`, `ssef/simulate.py`, `ssef/robustness.py` | M1 noise checks, scenarios, sensitivity |
 | `ssef/provenance.py` | Run provenance: data hashes, versions, seeds, git commit -> `run_info.json` |
@@ -43,7 +44,7 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
 | `run_m0.py`, `run_m1.py`, `run_backtest.py`, `run_density.py`, `run_evt.py`, `run_validation.py` | Reproducible drivers (`run_validation.py` is opt-in, slow) |
 | `updaters/`, `update_all.py` | Data refresh from MAS and the NY Fed (see `data/README.md`) |
 | `data/` | The three daily series and their data dictionary (`data/README.md`) |
-| `tests/` | `test_m0.py`, `test_m1.py`, `test_backtest.py`, `test_density.py`, `test_evt.py`, `test_validate_tests.py`, `test_data.py` |
+| `tests/` | `test_m0.py`, `test_m1.py`, `test_backtest.py`, `test_density.py`, `test_evt.py`, `test_fast_boot.py`, `test_validate_tests.py`, `test_run_validation.py`, `test_data.py` |
 | `README_M1.md` | M1 notes and open decisions |
 
 ## Conventions

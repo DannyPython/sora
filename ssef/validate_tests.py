@@ -27,14 +27,22 @@ Method
      "M0 is enough"; for the two gates "no SOFR link" (a rejection there is a FALSE PASS); for CUSUM "parameters are
      stable", which is false in the level-shift process.
 
+Speed: the bootstrap tests dominate the cost (three per dataset, B draws each), so they run through fast_boot.py, which
+gives the same numbers as nested.py about five times faster (`fast=False` uses nested.py). run_mc reports progress,
+can write a checkpoint after every few datasets and resume from it, and returns the datasets finished so far if it is
+interrupted (Ctrl-C). The datasets are processed process by process in rotation, so a partial run is balanced.
+
 Limits that stay: the answer depends on the DGPs chosen (in particular the speed of adjustment); SOFR and FX are
 conditioned on, not modelled; one run has Monte Carlo error of about 1 pp at 5% with 400 datasets.
 """
 from __future__ import annotations
 
+import json
+import time
 import warnings
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -42,7 +50,7 @@ from scipy import stats
 from statsmodels.stats.diagnostic import breaks_cusumolsresid
 
 from . import cointegration as C
-from . import nested
+from . import fast_boot, nested
 from . import restricted_ecm as E
 from .ols import OLSFit, exclusion_f, exclusion_wald_hac, subset
 
@@ -131,6 +139,7 @@ class Context:
     null: str = "unit_root"
     ecm_gate: bool = True
     block: int = 10
+    fast: bool = True
 
 
 _CTX: Context | None = None
@@ -154,6 +163,7 @@ def one_sim(task: tuple) -> dict:
     d["r"] = simulate_ecm(dgp.coef, df, p, shocks, D)
 
     seeds = rng.integers(1 << 31, size=3)
+    boot = fast_boot if ctx.fast else nested                                   # same numbers, different speed
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         m = E.fit_ecm(d, p, 0, True)
@@ -161,15 +171,15 @@ def one_sim(task: tuple) -> dict:
         row = {"dgp": dgp.name, "i": i, "h0_true": dgp.h0_true, "c1": m.c1,
                "classical": exclusion_f(m.fit, subset(m.fit, drop))["p_classical"],
                "hac": exclusion_wald_hac(m.fit, drop)["p_hac_F"],
-               "boot": nested.anchor_test(d, p, 0, True, ctx.null, ctx.B, ctx.block, int(seeds[0]))["p_boot_F"],
+               "boot": boot.anchor_test(d, p, 0, True, ctx.null, ctx.B, ctx.block, int(seeds[0]))["p_boot_F"],
                "boot_break": np.nan,
                "eg": float(C.engle_granger(d["r"], d["x"], lags=[], trends=("c",)).iloc[0]["p_value"]),
                "ecm_gate": np.nan}
         if dgp.break_date is not None:
-            row["boot_break"] = nested.anchor_test(d, p, 0, True, ctx.null, ctx.B, ctx.block, int(seeds[1]),
-                                                   break_date=dgp.break_date)["p_boot_F"]
+            row["boot_break"] = boot.anchor_test(d, p, 0, True, ctx.null, ctx.B, ctx.block, int(seeds[1]),
+                                                 break_date=dgp.break_date)["p_boot_F"]
         if ctx.ecm_gate:
-            row["ecm_gate"] = nested.cointegration_ecm_test(d, p, 0, True, ctx.B, ctx.block, int(seeds[2]))["p_boot_t_left"]
+            row["ecm_gate"] = boot.cointegration_ecm_test(d, p, 0, True, ctx.B, ctx.block, int(seeds[2]))["p_boot_t_left"]
         try:
             row["cusum"] = float(breaks_cusumolsresid(m.fit.resid.to_numpy(), ddof=m.fit.k)[1])
         except Exception:
@@ -177,18 +187,107 @@ def one_sim(task: tuple) -> dict:
     return row
 
 
+def make_context(df, p, dgps, m1, m0, B: int = 99, null: str = "unit_root", ecm_gate: bool = True, block: int = 10,
+                 fast: bool = True) -> Context:
+    return Context(df, p, dgps, {"m0": m0.resid.to_numpy(), "m1": m1.fit.resid.to_numpy()}, B, null, ecm_gate, block, fast)
+
+
+def seconds_per_dataset(ctx: Context, seed: int = 2027, repeats: int = 1) -> float:
+    """Wall-clock seconds one simulated dataset takes on this machine (one dataset per process, run in this process;
+    index 10**6 so that they are never part of a real run). Used to announce an estimate before a long run."""
+    _init(ctx)
+    t = time.perf_counter()
+    for r in range(repeats):
+        for j in range(len(ctx.dgps)):
+            one_sim((j, 10 ** 6 + r, seed))
+    return (time.perf_counter() - t) / (repeats * len(ctx.dgps))
+
+
+def estimate_seconds(per_dataset: float, n_datasets: int, workers: int, efficiency: float = 0.7) -> float:
+    """Rough wall-clock time of a run: parallel workers are not perfectly efficient (default 70%)."""
+    w = max(1, workers)
+    return per_dataset * n_datasets / (1 + (w - 1) * efficiency)
+
+
+def fmt_duration(sec: float) -> str:
+    sec = int(round(sec))
+    return f"{sec // 3600}h {sec % 3600 // 60:02d}m" if sec >= 3600 else f"{sec // 60}m {sec % 60:02d}s" if sec >= 60 else f"{sec}s"
+
+
+def _checkpoint_meta(ctx: Context, seed: int) -> dict:
+    """Everything that changes a dataset's result (the number of datasets does not: datasets are seeded one by one)."""
+    return {"seed": seed, "B": ctx.B, "null": ctx.null, "ecm_gate": ctx.ecm_gate, "block": ctx.block, "p": ctx.p, "n_obs": len(ctx.df),
+            "first_date": str(ctx.df.index[0].date()), "last_date": str(ctx.df.index[-1].date()),
+            "processes": [[d.name, sorted((k, round(v, 12)) for k, v in d.coef.items()), str(d.break_date)] for d in ctx.dgps]}
+
+
 def run_mc(df: pd.DataFrame, p: int, dgps: list, m1: E.M1ECM, m0: OLSFit, n_sims: int = 400, B: int = 99,
-           seed: int = 2027, workers: int = 1, null: str = "unit_root", ecm_gate: bool = True, block: int = 10) -> pd.DataFrame:
-    """One row per simulated dataset (p-values of every test). Reproducible for a given seed, whatever `workers`."""
-    ctx = Context(df, p, dgps, {"m0": m0.resid.to_numpy(), "m1": m1.fit.resid.to_numpy()}, B, null, ecm_gate, block)
-    tasks = [(j, i, seed) for j in range(len(dgps)) for i in range(n_sims)]
-    if workers <= 1:
-        _init(ctx)
-        rows = [one_sim(t) for t in tasks]
-    else:
-        with ProcessPoolExecutor(workers, initializer=_init, initargs=(ctx,)) as ex:
-            rows = list(ex.map(one_sim, tasks, chunksize=8))
-    return pd.DataFrame(rows)
+           seed: int = 2027, workers: int = 1, null: str = "unit_root", ecm_gate: bool = True, block: int = 10,
+           fast: bool = True, progress=None, checkpoint=None, resume: bool = False, flush_every: int = 25) -> pd.DataFrame:
+    """One row per simulated dataset (p-values of every test). Reproducible for a given seed, whatever `workers`.
+
+    progress(done, total)   called after every finished dataset (raise KeyboardInterrupt from it to stop early)
+    checkpoint              path of a CSV that receives the finished rows every `flush_every` datasets
+    resume                  continue from that checkpoint (same settings required) instead of starting again
+    Datasets are scheduled process by process in rotation, so the first k finished datasets are spread over all
+    processes. If the run is interrupted (Ctrl-C) the finished rows are returned and frame.attrs['interrupted'] is True;
+    frame.attrs['expected'] is the number of datasets a complete run has."""
+    ctx = make_context(df, p, dgps, m1, m0, B, null, ecm_gate, block, fast)
+    names = [d.name for d in dgps]
+    tasks = [(j, i, seed) for i in range(n_sims) for j in range(len(dgps))]
+    rows, ck, meta_path = [], (Path(checkpoint) if checkpoint else None), None
+    if ck is not None:
+        meta_path = ck.with_suffix(".json")
+        meta = _checkpoint_meta(ctx, seed)
+        if resume and ck.exists() and meta_path.exists():
+            if json.loads(meta_path.read_text()) != json.loads(json.dumps(meta)):
+                raise ValueError(f"{ck} was written with other settings (seed, bootstrap draws, lags, processes, data ...): "
+                                 "delete it or use another --out to start again")
+            prev = pd.read_csv(ck)
+            want = {(nm, i) for i in range(n_sims) for nm in names}
+            prev = prev[[(a, b) in want for a, b in zip(prev["dgp"], prev["i"])]].drop_duplicates(["dgp", "i"])
+            rows = prev.to_dict("records")
+            have = set(zip(prev["dgp"], prev["i"]))
+            tasks = [t for t in tasks if (names[t[0]], t[1]) not in have]
+        else:
+            ck.parent.mkdir(parents=True, exist_ok=True)
+            ck.unlink(missing_ok=True)
+            meta_path.write_text(json.dumps(meta))
+    total = len(rows) + len(tasks)
+    pending = []
+
+    def flush():
+        if ck is not None and pending:
+            pd.DataFrame(pending).to_csv(ck, mode="a", header=not ck.exists(), index=False)
+            pending.clear()
+
+    interrupted, ex = False, None
+    try:
+        if workers <= 1 or len(tasks) <= 1:
+            _init(ctx)
+            stream = map(one_sim, tasks)
+        else:
+            ex = ProcessPoolExecutor(workers, initializer=_init, initargs=(ctx,))
+            stream = ex.map(one_sim, tasks, chunksize=max(1, min(8, len(tasks) // (workers * 20))))
+        for row in stream:
+            rows.append(row)
+            pending.append(row)
+            if len(pending) >= flush_every:
+                flush()
+            if progress is not None:
+                progress(len(rows), total)
+    except KeyboardInterrupt:
+        interrupted = True
+    finally:
+        flush()
+        if ex is not None:
+            ex.shutdown(wait=not interrupted, cancel_futures=True)
+    out = pd.DataFrame(rows)
+    if len(out):
+        order = {nm: k for k, nm in enumerate(names)}
+        out = out.assign(_o=out["dgp"].map(order)).sort_values(["_o", "i"]).drop(columns="_o").reset_index(drop=True)
+    out.attrs.update({"interrupted": interrupted, "expected": n_sims * len(dgps)})
+    return out
 
 
 # ------------------------------------------------------------------ summary

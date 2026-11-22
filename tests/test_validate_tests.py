@@ -191,3 +191,93 @@ def test_on_the_real_data_a_strong_anchor_is_found_and_a_constant_mean_is_not():
     rate = raw.assign(rej=raw["boot"] < 0.05).groupby("dgp")["rej"].mean()
     assert rate["m1_b1_a-0.0300"] >= 0.9
     assert rate["m0"] <= 0.25
+
+
+# ------------------------------------------------------------------ speed, progress, checkpoint, interruption
+def tiny_setup(n=400, seed=9):
+    df = sim_system(n, seed=seed)
+    m1, m0 = _models(df)
+    return df, m1, m0, vt.make_dgps(df, m1, m0, anchors=((1.0, -0.05),), break_date=df.index[300], level_shift=-0.01)
+
+
+def test_the_fast_and_the_reference_bootstrap_give_the_same_datasets():
+    df, m1, m0, dgps = tiny_setup()
+    kw = dict(n_sims=2, B=19, seed=3)
+    a = vt.run_mc(df, 2, dgps, m1, m0, fast=True, **kw)
+    b = vt.run_mc(df, 2, dgps, m1, m0, fast=False, **kw)
+    pd.testing.assert_frame_equal(a, b, check_exact=False, rtol=1e-7)
+
+
+def test_datasets_are_scheduled_in_rotation_so_a_partial_run_covers_every_process():
+    df, m1, m0, dgps = tiny_setup()
+    seen = []
+
+    def stop_after_eight(done, total):
+        seen.append((done, total))
+        if done == 8:
+            raise KeyboardInterrupt
+    out = vt.run_mc(df, 2, dgps, m1, m0, n_sims=5, B=9, progress=stop_after_eight)
+    assert out.attrs["interrupted"] is True and out.attrs["expected"] == 5 * len(dgps) and len(out) == 8
+    assert set(out["dgp"]) == {d.name for d in dgps}                                  # all four processes present
+    assert seen[0] == (1, 5 * len(dgps)) and seen[-1] == (8, 5 * len(dgps))
+    assert out.groupby("dgp")["i"].max().le(1).all()                                  # 8 datasets = 2 rounds of 4 processes
+
+
+def test_progress_is_reported_after_every_dataset_and_a_clean_run_is_not_marked_interrupted():
+    df, m1, m0, dgps = tiny_setup()
+    calls = []
+    out = vt.run_mc(df, 2, dgps, m1, m0, n_sims=2, B=9, progress=lambda d, t: calls.append((d, t)))
+    assert calls == [(k, 2 * len(dgps)) for k in range(1, 2 * len(dgps) + 1)]
+    assert out.attrs == {"interrupted": False, "expected": 2 * len(dgps)}
+
+
+def test_an_interrupted_run_resumes_to_exactly_the_result_of_an_uninterrupted_one(tmp_path):
+    df, m1, m0, dgps = tiny_setup()
+    ck = tmp_path / "partial.csv"
+    kw = dict(B=9, seed=5, checkpoint=ck, flush_every=3)
+
+    def stop(done, total):
+        if done == 7:
+            raise KeyboardInterrupt
+    part = vt.run_mc(df, 2, dgps, m1, m0, n_sims=4, progress=stop, **kw)
+    assert part.attrs["interrupted"] and len(part) == 7 and len(pd.read_csv(ck)) == 7      # everything finished is on disk
+    seen = []
+    full = vt.run_mc(df, 2, dgps, m1, m0, n_sims=4, resume=True, progress=lambda d, t: seen.append((d, t)), **kw)
+    assert not full.attrs["interrupted"] and len(full) == 4 * len(dgps) and seen[0] == (8, 16)      # 7 reused, 9 computed
+    fresh = vt.run_mc(df, 2, dgps, m1, m0, n_sims=4, B=9, seed=5)
+    pd.testing.assert_frame_equal(full, fresh, check_exact=False, rtol=1e-9)
+    assert len(pd.read_csv(ck)) == 16
+
+
+def test_resume_can_extend_the_number_of_datasets():
+    df, m1, m0, dgps = tiny_setup()
+    ck = "partial.csv"
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        ck = os.path.join(d, ck)
+        vt.run_mc(df, 2, dgps, m1, m0, n_sims=2, B=9, seed=5, checkpoint=ck)
+        more = vt.run_mc(df, 2, dgps, m1, m0, n_sims=3, B=9, seed=5, checkpoint=ck, resume=True)
+    pd.testing.assert_frame_equal(more, vt.run_mc(df, 2, dgps, m1, m0, n_sims=3, B=9, seed=5), check_exact=False, rtol=1e-9)
+
+
+def test_resume_refuses_a_checkpoint_made_with_other_settings(tmp_path):
+    df, m1, m0, dgps = tiny_setup()
+    ck = tmp_path / "partial.csv"
+    vt.run_mc(df, 2, dgps, m1, m0, n_sims=1, B=9, seed=5, checkpoint=ck)
+    with pytest.raises(ValueError, match="other settings"):
+        vt.run_mc(df, 2, dgps, m1, m0, n_sims=1, B=19, seed=5, checkpoint=ck, resume=True)         # other bootstrap size
+    with pytest.raises(ValueError, match="other settings"):
+        vt.run_mc(df, 2, dgps, m1, m0, n_sims=1, B=9, seed=6, checkpoint=ck, resume=True)          # other seed
+    again = vt.run_mc(df, 2, dgps, m1, m0, n_sims=1, B=9, seed=5, checkpoint=ck)                   # without resume: starts again
+    assert len(again) == len(dgps) and len(pd.read_csv(ck)) == len(dgps)
+
+
+def test_time_estimate_helpers():
+    assert vt.estimate_seconds(0.1, 2400, 1) == pytest.approx(240.0)
+    assert vt.estimate_seconds(0.1, 2400, 4) == pytest.approx(240.0 / (1 + 3 * 0.7))
+    assert vt.estimate_seconds(0.1, 2400, 0) == pytest.approx(240.0)                       # nonsense worker counts count as one
+    assert [vt.fmt_duration(s) for s in (7, 75, 3725)] == ["7s", "1m 15s", "1h 02m"]
+    df, m1, m0, dgps = tiny_setup()
+    ctx = vt.make_context(df, 2, dgps, m1, m0, B=9)
+    assert 0 < vt.seconds_per_dataset(ctx) < 30
