@@ -64,6 +64,8 @@ def design(dgp: nested.NullDGP, R: np.ndarray):
             c = np.broadcast_to(dgp.x[idx - 1], (B, m))
         elif nm == "shift":
             c = np.broadcast_to(np.asarray(dgp.shift, float)[idx - 1], (B, m))
+        elif nm == "m_lag":
+            c = np.broadcast_to(dgp.m[idx - 1], (B, m))
         elif nm.startswith("dx"):
             c = np.broadcast_to(dx[idx - int(nm[2:])], (B, m))
         elif nm == "z":
@@ -124,5 +126,5 @@ def anchor_test(df, p: int = 2, q: int = 0, with_z: bool = True, null: str = "un
 def cointegration_ecm_test(df, p: int = 2, q: int = 0, with_z: bool = True, B: int = 499, block: int = 10,
                            seed: int = 2027, break_date=None) -> dict:
     """Same as nested.cointegration_ecm_test (H0: no levels relation), faster."""
-    restrict = ["r_lag", "x_lag"] + (["shift"] if break_date is not None else [])
-    return bootstrap(df, p, q, with_z, restrict, "unit_root", B, block, seed, break_date, tcol="r_lag")
+    return bootstrap(df, p, q, with_z, nested.levels_restriction(df, break_date), "unit_root", B, block, seed, break_date,
+                     tcol="r_lag")

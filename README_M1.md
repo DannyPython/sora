@@ -11,7 +11,8 @@ Not included: M0 report/headline, EVT, VaR backtests, S-REIT step, updaters (see
     python -m pytest            # all tests, about a minute
 
 Useful options: `--p 2` (fix the dr lags; default is the BIC choice), `--no-fx`, `--sofr-lag same-day`,
-`--break-date 2025-04-14` (override the Gregory-Hansen date), `--B 999`, `--window 500`, `--horizons 1 20 60`.
+`--break-date 2025-04-14` (override the Gregory-Hansen date), `--policy slope` (MAS policy stance in the anchor, see the
+main README), `--B 999`, `--window 500`, `--horizons 1 20 60`.
 
 ## Layout (the whole project is now one package, `ssef/`; see the main README for the M0 files)
 
@@ -47,5 +48,7 @@ Useful options: `--p 2` (fix the dr lags; default is the BIC choice), `--no-fx`,
 * Conditional EVT (GARCH filter first) and the S-REIT repricing-gap step. (VaR backtests: done, `run_backtest.py`.)
 * **Rotate the two MAS API keys that are in the git history** (the updaters no longer contain keys, but the old
   commits still do), then put the new ones in `.env`.
-* Anchor variable: adding forward points would make CIP hold by construction; settle with the mentor first.
+* Anchor variable: adding forward points would make CIP hold by construction; settle with the mentor first. The MAS policy
+  stance (`--policy`) is the non-circular alternative: verify `data/MAS_policy_statements.csv` and ask the mentor whether a
+  -1/0/+1 coding of the (unpublished) slope is acceptable.
 * Which MAS field is the SORA series (overnight vs compounded): `python updaters/update_sora.py --inspect`.

@@ -5,12 +5,13 @@ regressor is I(1) and the long-run relation is absent, so its p-value is not a v
 reference distribution is BUILT: data are re-generated under the null, the same statistic is recomputed, and
 the p-value is the share of re-generated statistics at least as extreme.
 
-  anchor_test               H0: every SOFR and FX coefficient is 0 (M0 = M1 minus nested_columns, same sample)
-  cointegration_ecm_test    H0: r_lag = x_lag = 0 (no levels relation at all): F (Pesaran-Shin-Smith type) and
+  anchor_test               H0: every SOFR, FX and policy-stance coefficient is 0 (M0 = M1 minus nested_columns, same sample)
+  cointegration_ecm_test    H0: r_lag = x_lag (= m_lag) = 0 (no levels relation at all): F (Pesaran-Shin-Smith type) and
                             the t-test on r_lag (Banerjee-Dolado-Mestre type), bootstrap critical values
+  policy_test               H0: the policy stance adds nothing once SOFR is in the anchor (m_lag = 0, the rest of M1 kept)
 
 Null DGP: restricted ECM fitted on the data, residuals resampled in moving blocks (keeps volatility clustering),
-r re-generated recursively; x, z and the dummy are held at their actual values (I(1) path kept).
+r re-generated recursively; x, z, the policy stance m and the dummy are held at their actual values (I(1) path kept).
 null='unit_root' imposes a=0 (r is a random walk under H0: the spurious-regression case);
 null='fitted' keeps the estimated mean reversion of the restricted model (only differs for anchor_test).
 """
@@ -19,7 +20,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from .restricted_ecm import design_arrays, nested_columns, shift_dummy
+from .restricted_ecm import design_arrays, nested_columns, shift_dummy, stance_array
 
 
 def block_idx(n: int, block: int, rng) -> np.ndarray:
@@ -58,7 +59,8 @@ class NullDGP:
         self.x = df["x"].to_numpy()
         self.z = df["z"].to_numpy() if self.with_z else None
         self.shift = shift_dummy(df, break_date)
-        y, X, names, s = design_arrays(self.r, self.x, self.z, p, q, self.with_z, self.shift)
+        self.m = stance_array(df)
+        y, X, names, s = design_arrays(self.r, self.x, self.z, p, q, self.with_z, self.shift, self.m)
         self.y, self.X, self.names, self.s = y, X, names, s
         self.restrict = nested_columns(names) if restrict is None else list(restrict)
         drop = set(self.restrict) | ({"r_lag"} if null == "unit_root" else set())
@@ -97,7 +99,7 @@ class NullDGP:
         return out
 
     def stats(self, r_star, restrict, tcol="r_lag"):
-        y, X, names, _ = design_arrays(r_star, self.x, self.z, self.p, self.q, self.with_z, self.shift)
+        y, X, names, _ = design_arrays(r_star, self.x, self.z, self.p, self.q, self.with_z, self.shift, self.m)
         return _stats(y, X, names, restrict, tcol)
 
 
@@ -119,13 +121,30 @@ def _bootstrap(df, p, q, with_z, restrict, null, B, block, seed, break_date, tco
 
 def anchor_test(df, p: int = 2, q: int = 0, with_z: bool = True, null: str = "unit_root", B: int = 499,
                 block: int = 10, seed: int = 2027, break_date=None) -> dict:
-    """H0: M0 is enough (SOFR level, SOFR changes and FX all excluded). Returns the bootstrap F p-value (the valid one)."""
+    """H0: M0 is enough (SOFR level, SOFR changes, FX and the policy stance all excluded). Returns the bootstrap F
+    p-value (the valid one)."""
     return _bootstrap(df, p, q, with_z, None, null, B, block, seed, break_date, tcol="x_lag")
+
+
+def levels_restriction(df, break_date=None) -> list:
+    """Every long-run (level) term of the ECM: what 'no levels relation' sets to zero."""
+    return (["r_lag", "x_lag"] + (["shift"] if break_date is not None else [])
+            + (["m_lag"] if stance_array(df) is not None else []))
 
 
 def cointegration_ecm_test(df, p: int = 2, q: int = 0, with_z: bool = True, B: int = 499, block: int = 10,
                            seed: int = 2027, break_date=None) -> dict:
-    """H0: no levels relation (r_lag = x_lag = 0, plus the shift dummy if one is included).
+    """H0: no levels relation (r_lag = x_lag = 0, plus the shift dummy and the policy stance if included).
     F on the excluded levels (PSS-type) and left-tail t on r_lag (BDM-type), bootstrap p-values."""
-    restrict = ["r_lag", "x_lag"] + (["shift"] if break_date is not None else [])
-    return _bootstrap(df, p, q, with_z, restrict, "unit_root", B, block, seed, break_date, tcol="r_lag")
+    return _bootstrap(df, p, q, with_z, levels_restriction(df, break_date), "unit_root", B, block, seed, break_date,
+                      tcol="r_lag")
+
+
+def policy_test(df, p: int = 2, q: int = 0, with_z: bool = True, B: int = 499, block: int = 10, seed: int = 2027,
+                break_date=None) -> dict:
+    """H0: the MAS policy stance adds nothing to the anchor once SOFR is in (m_lag = 0). The null DGP is M1 WITHOUT the
+    stance, with its fitted speed of adjustment (null='fitted'): SOFR keeps whatever pull it has under H0. One
+    restriction, so F = t^2: 'p_boot_F' is the two-sided p-value. Requires a policy column 'm' that changes."""
+    if stance_array(df) is None:
+        raise ValueError("policy_test needs a policy stance column 'm' that changes in the sample")
+    return _bootstrap(df, p, q, with_z, ["m_lag"], "fitted", B, block, seed, break_date, tcol="m_lag")

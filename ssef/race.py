@@ -4,8 +4,12 @@ Direct h-step forecasts of r_{T+h} from information at origin T, rolling window 
 M0 and M1 are the estimated ECM (restricted_ecm), with regressors dated at the origin (restricted_ecm.origin_design):
   RW : r_T                                                  (random-walk benchmark - the third competitor)
   M0 : r_{T+h} on [1, r_T, dr_T .. dr_{T-p+1}]              (classical Vasicek on SORA alone)
-  M1 : M0 + [x_T, dx_T .. dx_{T-q}, z_T]                     (anchor moves with SOFR and FX)
+  M1 : M0 + [x_T, (m_T), dx_T .. dx_{T-q}, z_T]              (anchor moves with SOFR, FX and the MAS policy stance m)
 M0 = M1 minus restricted_ecm.nested_columns, so the two cannot drift apart. p = 0 gives the Proposal's AR(1).
+The policy stance m only changes at a handful of MAS statements, so many rolling windows hold one value of it (collinear
+with the constant). Its coefficient is used only when the window has at least MIN_POLICY_OBS rows on each side of the
+latest stance; otherwise it is set to 0 for that origin (the model ignores a policy effect it has not seen yet).
+This rule uses the window's data only: no look-ahead.
 The anchor shows up in slow moves, so horizons 1, 20 and 60 days are used by default.
 Training pairs at origin T only use targets already observed (t + h <= T): no look-ahead.
 
@@ -21,13 +25,31 @@ import pandas as pd
 from scipy import stats
 
 from .nested import NullDGP
-from .restricted_ecm import nested_columns, origin_design
+from .restricted_ecm import nested_columns, origin_design, stance_array
 
 PAIRS = (("M0 vs RW", "rw", "m0"), ("M1 vs RW", "rw", "m1"), ("M1 vs M0", "m0", "m1"))
+MIN_POLICY_OBS = 20     # rows needed on each side of the latest stance in a window before its effect is estimated
 
 
-def _rolling(R, X, h, window):
-    """Rolling-window OLS forecasts for all origins at once (cumulative sums of X'X and X'y)."""
+def step_support(c, T, h: int, window: int, min_obs: int) -> np.ndarray:
+    """For a step regressor c (few distinct values): True at origin T when its training window (rows T-h-window+1 ..
+    T-h) has at least `min_obs` rows at the latest value c[T-h] AND at least `min_obs` rows at other values."""
+    c = np.asarray(c, float)
+    hi, lo = T - h, T - h - window + 1
+    last = c[hi]
+    ok = np.zeros(len(T), bool)
+    for level in np.unique(c[:len(c) - h]):
+        cum = np.r_[0, np.cumsum(c[:len(c) - h] == level)]
+        cnt = cum[hi + 1] - cum[lo]
+        sel = last == level
+        ok[sel] = np.minimum(cnt[sel], window - cnt[sel]) >= min_obs
+    return ok
+
+
+def _rolling(R, X, h, window, steps=(), min_obs: int = MIN_POLICY_OBS):
+    """Rolling-window OLS forecasts for all origins at once (cumulative sums of X'X and X'y).
+    steps: column indices of step regressors (the policy stance); at origins where step_support fails the column is
+    dropped from that window's regression (its coefficient set to 0)."""
     n, k = X.shape
     m = n - h
     y = R[h:]
@@ -37,22 +59,32 @@ def _rolling(R, X, h, window):
     Cb = np.concatenate([np.zeros((1, k)), np.cumsum(b, axis=0)])
     T = np.arange(window + h - 1, n - h)
     hi, lo = T - h, T - h - window + 1
-    beta = np.linalg.solve(CA[hi + 1] - CA[lo], (Cb[hi + 1] - Cb[lo])[..., None])[..., 0]
+    M, v = CA[hi + 1] - CA[lo], Cb[hi + 1] - Cb[lo]
+    for j in steps:
+        dead = ~step_support(X[:, j], T, h, window, min_obs)
+        M[dead, j, :] = 0.0
+        M[dead, :, j] = 0.0
+        M[dead, j, j] = 1.0
+        v[dead, j] = 0.0
+    beta = np.linalg.solve(M, v[..., None])[..., 0]
     return T, np.einsum("ti,ti->t", X[T], beta)
 
 
-def direct_forecasts(r, x, z, h: int, window: int = 500, with_z: bool = True, p: int = 0, q: int = 0) -> dict:
+def direct_forecasts(r, x, z, h: int, window: int = 500, with_z: bool = True, p: int = 0, q: int = 0, m=None) -> dict:
     """RW, M0 and M1 forecasts for one horizon (decimals); x=None gives RW and M0 only. "T" holds the origins
-    as positions in r. Computation is done in percent for conditioning."""
+    as positions in r. m: optional policy stance (a step series, not a rate). Computation is done in percent for
+    conditioning."""
     pct = lambda v: None if v is None else np.asarray(v, float) * 100.0
     R = pct(r)
-    X1, names, s = origin_design(R, pct(x), pct(z) if with_z else None, p, q, with_z)
+    X1, names, s = origin_design(R, pct(x), pct(z) if with_z else None, p, q, with_z,
+                                 None if (m is None or x is None) else np.asarray(m, float))
     m0_cols = [i for i, nm in enumerate(names) if nm not in nested_columns(names)]
     Rs = R[s:]
     T, f0 = _rolling(Rs, X1[:, m0_cols], h, window)
     out = {"T": T + s, "actual": Rs[T + h] / 100.0, "rw": Rs[T] / 100.0, "m0": f0 / 100.0}
     if x is not None:
-        out["m1"] = _rolling(Rs, X1, h, window)[1] / 100.0
+        steps = [names.index("m_lag")] if "m_lag" in names else []
+        out["m1"] = _rolling(Rs, X1, h, window, steps)[1] / 100.0
     return out
 
 
@@ -70,10 +102,10 @@ def clark_west(actual, f_small, f_large, h: int) -> float:
     return _nw_t(e_s ** 2 - (e_l ** 2 - (f_small - f_large) ** 2), max(h - 1, 0))
 
 
-def _race_stats(r, x, z, hs, window, with_z, p, q):
+def _race_stats(r, x, z, hs, window, with_z, p, q, m=None):
     out = {}
     for h in hs:
-        fc = direct_forecasts(r, x, z, h, window, with_z, p, q)
+        fc = direct_forecasts(r, x, z, h, window, with_z, p, q, m)
         out[h] = {name: clark_west(fc["actual"], fc[s], fc[l], h) for name, s, l in PAIRS}
     return out
 
@@ -86,10 +118,11 @@ def run_race(df: pd.DataFrame, horizons=(1, 20, 60), window: int = 500, with_z: 
     with_z = with_z and "z" in df
     r, x = df["r"].to_numpy(), df["x"].to_numpy()
     z = df["z"].to_numpy() if with_z else None
+    m = stance_array(df)
     idx = df.index
     rows, fcs = [], {}
     for h in horizons:
-        fc = direct_forecasts(r, x, z, h, window, with_z, p, q)
+        fc = direct_forecasts(r, x, z, h, window, with_z, p, q, m)
         fcs[h] = pd.DataFrame({"origin": idx[fc["T"]], "actual": fc["actual"], "rw": fc["rw"], "m0": fc["m0"],
                                "m1": fc["m1"]}, index=idx[fc["T"] + h])
         row = {"h": h, "n_oos": len(fc["T"])}
@@ -110,7 +143,7 @@ def run_race(df: pd.DataFrame, horizons=(1, 20, 60), window: int = 500, with_z: 
         rng = np.random.default_rng(seed)
         acc = {h: {name: np.empty(B) for name, _, _ in PAIRS} for h in horizons}
         for b in range(B):
-            st = _race_stats(dgp.draw(rng), x, z, horizons, window, with_z, p, q)
+            st = _race_stats(dgp.draw(rng), x, z, horizons, window, with_z, p, q, m)
             for h in horizons:
                 for name, _, _ in PAIRS:
                     acc[h][name][b] = st[h][name]

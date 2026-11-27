@@ -19,8 +19,9 @@ def make_scenarios(x_last: float, n_steps: int, shock: float = 0.01, ramp: int =
 
 
 def simulate_ecm(model: M1ECM, df: pd.DataFrame, x_path, z_path=None, n_paths: int = 10_000, seed: int = 2027,
-                 method: str = "gaussian", floor: float | None = None) -> np.ndarray:
-    """(n_paths, n_steps + 1); column 0 is the last observed r. x_path[0] is SOFR for the first simulated day."""
+                 method: str = "gaussian", floor: float | None = None, m_path=None) -> np.ndarray:
+    """(n_paths, n_steps + 1); column 0 is the last observed r. x_path[0] is SOFR for the first simulated day.
+    m_path: MAS policy stance on each simulated day (default: held at its last value, i.e. no further MAS move)."""
     c = dict(zip(model.fit.names, model.fit.coef))
     p, q = model.p, model.q
     x_path = np.asarray(x_path, float)
@@ -34,11 +35,16 @@ def simulate_ecm(model: M1ECM, df: pd.DataFrame, x_path, z_path=None, n_paths: i
     r = np.empty((n_paths, n_steps + 1))
     r[:, 0] = df["r"].iloc[-1]
     shift = 1.0 if model.has_shift else 0.0                       # simulated days are all after the break
+    if model.has_policy:
+        m_last = float(df["m"].iloc[-1])
+        ms = np.r_[m_last, np.full(n_steps, m_last) if m_path is None else np.asarray(m_path, float)]
     for s in range(n_steps):
         i = off + s
         dri = c["const"] + c["r_lag"] * r[:, s] + c["x_lag"] * xs[i - 1] + eps[:, s]
         if model.has_shift:
             dri = dri + c["shift"] * shift
+        if model.has_policy:
+            dri = dri + c["m_lag"] * ms[s]                        # the stance known the day before, like x_lag
         for j in range(q + 1):
             dri = dri + c[f"dx{j}"] * (xs[i - j] - xs[i - j - 1])
         if model.with_z:

@@ -4,6 +4,8 @@ CSV formats (as produced by the updaters, dates d/m/Y, rates in percent):
   data/Domestic_Interest_Rates_clean.csv : SORA Value Date, SORA Publication Date, SORA
   data/SOFR_clean.csv                    : SOFR Effective Date, SOFR Publication Date, SOFR
   data/USDSGD_clean.csv                  : Date, USD/SGD   (SGD per USD)
+  data/MAS_policy_statements.csv         : Date, Type, Slope, Centre, Width, Verified, Summary  (one row per MAS
+                                           Monetary Policy Statement; -1 / 0 / +1 = ease / unchanged / tighten)
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 SORA_CSV = DATA_DIR / "Domestic_Interest_Rates_clean.csv"
 SOFR_CSV = DATA_DIR / "SOFR_clean.csv"
 FX_CSV = DATA_DIR / "USDSGD_clean.csv"
+POLICY_CSV = DATA_DIR / "MAS_policy_statements.csv"
 
 DT = 1.0 / 252.0          # one observation = one business-day step, in years
 
@@ -71,13 +74,59 @@ def make_z(usdsgd: pd.Series) -> pd.Series:
     return usdsgd.sort_index().pct_change().rename("z")
 
 
-def build_dataset(r: pd.Series, sofr: pd.DataFrame, z: pd.Series | None = None, strict: bool = True) -> pd.DataFrame:
+# ------------------------------------------------------------------ MAS policy stance
+# Which actions of a statement count towards the stance. 'slope' is the primary coding: under covered interest parity
+# the SORA - SOFR gap reflects the EXPECTED change of the SGD, and that is what the slope of the S$NEER band sets.
+# 'all' also counts re-centring the band (a one-off level move of the S$NEER, a robustness coding).
+STANCE_KINDS = {"slope": ("slope",), "all": ("slope", "centre")}
+
+
+def load_policy(path=POLICY_CSV) -> pd.DataFrame:
+    """MAS Monetary Policy Statements, indexed by announcement date. Columns: type, slope, centre, width (each -1 / 0 / +1:
+    ease / unchanged / tighten; for width +1 = wider), verified (bool), summary."""
+    df = pd.read_csv(path, dtype={"Summary": str})
+    out = pd.DataFrame({
+        "type": df["Type"].to_numpy(),
+        "slope": df["Slope"].astype(int).to_numpy(),
+        "centre": df["Centre"].astype(int).to_numpy(),
+        "width": df["Width"].astype(int).to_numpy(),
+        "verified": df["Verified"].astype(str).str.strip().str.lower().isin(("yes", "true", "1")).to_numpy(),
+        "summary": df["Summary"].fillna("").to_numpy(),
+    }, index=pd.DatetimeIndex(_dmy(df["Date"]), name="announced"))
+    if not out.index.is_monotonic_increasing or out.index.has_duplicates:
+        raise ValueError(f"{path}: statement dates must be unique and in increasing order")
+    bad = ~out[["slope", "centre", "width"]].isin((-1, 0, 1)).all(axis=1)
+    if bad.any():
+        raise ValueError(f"{path}: Slope / Centre / Width must be -1, 0 or 1 (rows {list(out.index[bad].date)})")
+    return out
+
+
+def make_stance(policy: pd.DataFrame, dates: pd.DatetimeIndex, kind: str = "slope", strict: bool = True) -> pd.Series:
+    """Cumulative MAS policy stance known BEFORE each date: the running sum of the actions of every statement published
+    so far (kind 'slope': slope changes only; 'all': slope + re-centring). 0 = the stance before the first listed
+    statement; only changes matter, the level is absorbed by the regression constant.
+    strict=True : a statement counts from the next date on (as for SOFR: conservative);
+    strict=False: from its own date on (MAS publishes at 8am Singapore time, before that day's SORA transactions)."""
+    if kind not in STANCE_KINDS:
+        raise ValueError(f"kind must be one of {sorted(STANCE_KINDS)}")
+    dates = pd.DatetimeIndex(dates)
+    level = policy[list(STANCE_KINDS[kind])].sum(axis=1).cumsum().astype(float)
+    first_use = policy.index + (pd.Timedelta(days=1) if strict else pd.Timedelta(0))
+    known = pd.Series(level.to_numpy(), index=pd.DatetimeIndex(first_use, name="usable_from"))
+    return known.reindex(known.index.union(dates)).ffill().fillna(0.0).reindex(dates).rename("m")
+
+
+def build_dataset(r: pd.Series, sofr: pd.DataFrame, z: pd.Series | None = None, strict: bool = True,
+                  policy: pd.DataFrame | None = None, stance_kind: str = "slope") -> pd.DataFrame:
     """One row per SORA value date i: r_i, x_i (SOFR known before i), z_i (FX return on the previous
-    SORA date, so it is known before r_i). Past values only: no look-ahead."""
+    SORA date, so it is known before r_i), and with `policy` m_i (MAS stance known before i, see make_stance).
+    Past values only: no look-ahead."""
     df = pd.DataFrame({"r": r})
     df["x"] = known_sofr(sofr, df.index, strict)
     if z is not None:
         df["z"] = z.reindex(z.index.union(df.index)).ffill().reindex(df.index).shift(1)
+    if policy is not None:
+        df["m"] = make_stance(policy, df.index, stance_kind, strict)
     return df.dropna()
 
 

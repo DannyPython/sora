@@ -207,8 +207,11 @@ def format_m1_report(R: dict, a) -> str:
     L = ["=" * W, " M1 (policy-anchored Vasicek, error-correction form) on SORA", "=" * W]
     L.append(f"Data : {len(df)} daily obs, {df.index[0]:%d %b %Y} to {df.index[-1]:%d %b %Y}; SOFR timing: "
              + ("published BEFORE the SORA date" if a.sofr_lag == "strict" else "published on/before the SORA date"))
-    L.append("Model: d r(t) = c + a r(t-1) + b SOFR(t-1) + d dSOFR(t)" + (" + g FX(t)" if with_z else "")
-             + f" + {p} lags of d r + noise")
+    L.append("Model: d r(t) = c + a r(t-1) + b SOFR(t-1)" + (" + e STANCE(t-1)" if m_nb.has_policy else "")
+             + " + d dSOFR(t)" + (" + g FX(t)" if with_z else "") + f" + {p} lags of d r + noise")
+    if m_nb.has_policy:
+        L.append(f"STANCE = cumulative MAS policy stance, coding '{a.policy}' (data/MAS_policy_statements.csv); it moves "
+                 "the anchor at each MAS statement.")
     L.append(f"Lags : {p} lags of d r ({'BIC choice' if str(a.p).lower() == 'bic' else 'user choice'}; residual "
              f"Ljung-Box p = {lag_tab.loc[p, 'ljung_box_p']:.3f}).  Level reversion a = -(speed x dt).")
 
@@ -260,7 +263,12 @@ def format_m1_report(R: dict, a) -> str:
     for lab, key in (("no break", "no_break"), (f"level shift from {break_date:%d %b %Y}", "break")):
         c_ = coint.loc[key]
         L.append(f"{lab:<36}{c_['t']:<9.2f}{pv(c_['p_boot_t_left']):<9}{c_['F']:<9.2f}{pv(c_['p_boot_F']):<9}")
-    L.append("GATE (no break): " + ("PASSED" if R["gate_nobreak"] else "NOT PASSED - no stable levels relation between SORA and SOFR."))
+    if R.get("policy") is not None:
+        L.append("GATE (no break): " + ("PASSED - SORA, SOFR and the MAS stance share a levels relation (ECM bootstrap gate;"
+                                        " Engle-Granger and Gregory-Hansen above use SOFR only)." if R["gate_nobreak"]
+                                        else "NOT PASSED - no levels relation between SORA, SOFR and the MAS stance."))
+    else:
+        L.append("GATE (no break): " + ("PASSED" if R["gate_nobreak"] else "NOT PASSED - no stable levels relation between SORA and SOFR."))
     L.append("GATE (one break): " + ("PASSED" if ghC["reject_5pct"] else "NOT PASSED")
              + f" - the break date ({break_date:%d %b %Y}) is estimated from these data: treat conditional results as exploratory.")
 
@@ -278,6 +286,9 @@ def format_m1_report(R: dict, a) -> str:
     L.append(f"{'half-life (business days)':<34}{(np.log(2) / m_nb.kappa / DT if m_nb.valid else float('nan')):<26.0f}"
              f"{(np.log(2) / m_br.kappa / DT if m_br.valid else float('nan')):.0f}")
     L.append(f"{'beta1  long-run slope on SOFR':<34}{cell(st_nb, 'beta1'):<26}{cell(st_br, 'beta1')}")
+    if m_nb.has_policy:
+        L.append(f"{'beta2  anchor move per MAS action (pp)':<34}{cell(st_nb, 'beta2_policy', 100):<26}"
+                 f"{cell(st_br, 'beta2_policy', 100)}")
     L.append(f"{'level shift of anchor (pp)':<34}{'-':<26}{cell(st_br, 'level_shift', 100)}")
     if with_z:
         L.append(f"{'FX short-run coefficient g':<34}{m_nb.gamma_z:<26.4f}{m_br.gamma_z:.4f}")
@@ -286,7 +297,8 @@ def format_m1_report(R: dict, a) -> str:
     L.append("! Level terms use a non-standard distribution while SOFR is I(1): see the bootstrap tests below.")
 
     # ------------------------------------------------------------------ 4. nested test
-    L.append(head("4. Does M1 beat M0?  H0: no SOFR or FX term matters  (M0 = M1 minus every SOFR/FX column)"))
+    ext = "SOFR, FX or policy" if m_nb.has_policy else "SOFR or FX"
+    L.append(head(f"4. Does M1 beat M0?  H0: no {ext} term matters  (M0 = M1 minus every {ext.replace(' or ', '/')} column)"))
     L.append(f"{'specification':<26}{'F':<8}{'classical p':<13}{'HAC p':<9}{'bootstrap p':<14}{'(null: fitted a)'}")
     for lab, key in (("no break", "no_break"), (f"level shift {break_date:%b %Y}", "break")):
         n_ = nst.loc[key]
@@ -296,6 +308,19 @@ def format_m1_report(R: dict, a) -> str:
                              if nst.loc["no_break", "p_boot"] >= 0.05 else "H0 rejected without a break")
              + ("; REJECTED once a level shift is allowed (exploratory: break date chosen from the data)."
                 if nst.loc["break", "p_boot"] < 0.05 else "; not rejected with a level shift either."))
+
+    if R.get("policy_test") is not None:
+        pt, pol = R["policy_test"], R["policy"]
+        n_unv = int((~pol.loc[pol.index <= df.index[-1], "verified"]).sum())
+        L.append("\nDoes the MAS policy stance add to SOFR?  H0: e = 0, the rest of M1 kept (bootstrap, fitted speed)")
+        L.append(f"{'specification':<26}{'beta2 (pp/action)':<20}{'F':<8}{'bootstrap p'}")
+        for lab, key in (("no break", "no_break"), (f"level shift {break_date:%b %Y}", "break")):
+            r_ = pt.loc[key]
+            L.append(f"{lab:<26}{r_['beta2_policy_pp']:<20.2f}{r_['F']:<8.2f}{pv(r_['p_boot'])}")
+        L.append("Reading: if the stance is significant WITHOUT the break and the break adds little once the stance is in,")
+        L.append("the 2025 regime change is MAS policy (pre-specified from MAS statements), not a data-chosen date.")
+        if n_unv:
+            L.append(f"! {n_unv} policy statement(s) in the sample are not verified yet (column Verified in the CSV).")
 
     # ------------------------------------------------------------------ 5. race
     L.append(head(f"5. Out-of-sample race: random walk vs M0 vs M1  (direct forecasts, {a.window}-day rolling window)"))
@@ -353,9 +378,13 @@ def format_m1_report(R: dict, a) -> str:
 
     # ------------------------------------------------------------------ bottom line
     L += ["\n" + "=" * W, "Bottom line", "=" * W]
-    L.append(f"- No break: SORA and SOFR are {'cointegrated' if R['gate_nobreak'] else 'NOT shown to be cointegrated'} "
-             f"(Engle-Granger BIC p = {pv(R['egc_bic'])}; ECM bootstrap p = {pv(coint.loc['no_break', 'p_boot_t_left'])}); "
-             f"the anchor test does not reject (bootstrap p = {pv(nst.loc['no_break', 'p_boot'])}).")
+    pol = R.get("policy") is not None
+    pair = "SORA, SOFR and the MAS stance are" if pol else "SORA and SOFR are"
+    L.append(f"- No break: {pair} {'cointegrated' if R['gate_nobreak'] else 'NOT shown to be cointegrated'} "
+             f"(Engle-Granger BIC p = {pv(R['egc_bic'])}{', SOFR only' if pol else ''}; ECM bootstrap p = "
+             f"{pv(coint.loc['no_break', 'p_boot_t_left'])}); the anchor test "
+             f"{'rejects M0' if nst.loc['no_break', 'p_boot'] < 0.05 else 'does not reject'} "
+             f"(bootstrap p = {pv(nst.loc['no_break', 'p_boot'])}).")
     L.append(f"- Allowing one level shift ({break_date:%d %b %Y}): cointegration {'holds' if ghC['reject_5pct'] else 'does not hold'} "
              f"(Gregory-Hansen {ghC['stat']:.2f} vs 5% value {ghC['cv_5pct']:.2f}). Date is data-chosen: check it against MAS policy dates.")
     L.append(f"- Sensitive to the start date: EG p (const) from {pv(sd['EG_p_const(BIC)'].max())} to {pv(sd['EG_p_const(BIC)'].min())} across starts; "
@@ -363,8 +392,19 @@ def format_m1_report(R: dict, a) -> str:
     L.append("- Race: " + ("random walk is best at every horizon." if R["rw_best_all"] else "see table 5.")
              + f" Bootstrap Clark-West M1 vs M0 at {a.horizons[0]} day: p = {pv(S.loc[a.horizons[0], 'p_boot M1 vs M0'])}"
              + (f"; at {a.horizons[-1]} days: p = {pv(S.loc[a.horizons[-1], 'p_boot M1 vs M0'])}." if len(a.horizons) > 1 else "."))
-    L.append("- Headline the data support: no STABLE level anchor over the full window. A SOFR anchor appears only when a regime")
-    L.append("  change is allowed (data-chosen date) or the sample starts later, and its slope then varies a lot.")
+    if pol:
+        pt = R["policy_test"]
+        L.append(f"- MAS stance ('{a.policy}' coding, dates fixed by MAS statements, not by these data): anchor moves "
+                 f"{pt.loc['no_break', 'beta2_policy_pp']:.2f} pp per action, bootstrap p = {pv(pt.loc['no_break', 'p_boot'])}; "
+                 f"with the data-chosen break as well: {pt.loc['break', 'beta2_policy_pp']:.2f} pp, p = {pv(pt.loc['break', 'p_boot'])}.")
+        dm = df["m"].diff().fillna(0)
+        chg = dm[dm != 0]
+        L.append(f"- Read beta2 with care: the stance changes on {len(chg)} days only ("
+                 + ", ".join(f"{d:%b %Y} {v:+.0f}" for d, v in chg.items()) + "); the tightenings coincide with the Fed")
+        L.append("  hikes, so beta2 rests mostly on the 2025 easing. Verify every row of data/MAS_policy_statements.csv first.")
+    else:
+        L.append("- Headline the data support: no STABLE level anchor over the full window. A SOFR anchor appears only when a regime")
+        L.append("  change is allowed (data-chosen date) or the sample starts later, and its slope then varies a lot.")
     L.append("- Open decisions: anchor variable (forward points would make CIP hold by construction), SORA field definition.")
     return "\n".join(L)
 

@@ -8,6 +8,8 @@ the headline numbers. The plain-language report is optional (--report); figures 
     python run_m1.py --p 2 --q 0      # fix the lag of dr instead of the BIC choice
     python run_m1.py --no-fx          # drop the FX term (Blueprint Sec. 10 fallback)
     python run_m1.py --sofr-lag same-day --break-date 2025-04-14
+    python run_m1.py --policy slope        # anchor = SOFR + MAS policy stance (data/MAS_policy_statements.csv)
+                                           #   -> results/m1_policy_slope/   ('all' also counts re-centring)
 """
 from __future__ import annotations
 
@@ -32,6 +34,9 @@ def parse_args(argv=None):
     ap.add_argument("--no-fx", action="store_true")
     ap.add_argument("--sofr-lag", choices=["strict", "same-day"], default="strict")
     ap.add_argument("--break-date", default=None, help="override the Gregory-Hansen break date (YYYY-MM-DD)")
+    ap.add_argument("--policy", choices=["none", "slope", "all"], default="none",
+                    help="add the MAS policy stance to the anchor: 'slope' (slope changes, primary coding) or 'all' "
+                         "(slope + re-centring). Timing follows --sofr-lag.")
     ap.add_argument("--B", type=int, default=499, help="bootstrap draws for the nested / cointegration tests")
     ap.add_argument("--race-B", type=int, default=499)
     ap.add_argument("--gh-sim", type=int, default=200)
@@ -41,8 +46,10 @@ def parse_args(argv=None):
     ap.add_argument("--seed", type=int, default=2027)
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--report", action="store_true", help="also print the long plain-language report")
-    ap.add_argument("--out", default="results/m1")
+    ap.add_argument("--out", default=None, help="output folder (default results/m1, or results/m1_policy_<coding>)")
     a = ap.parse_args(argv)
+    if a.out is None:
+        a.out = "results/m1" if a.policy == "none" else f"results/m1_policy_{a.policy}"
     if a.fast:
         a.B, a.race_B, a.gh_sim = 99, 99, 40
     return a
@@ -58,7 +65,12 @@ def compute(a) -> dict:
     sofr = loaders.load_sofr()
     fx_ok = (not a.no_fx) and loaders.FX_CSV.exists()
     z = loaders.make_z(loaders.load_usdsgd()) if fx_ok else None
-    df = loaders.build_dataset(r_all, sofr, z, strict=(a.sofr_lag == "strict"))
+    policy = loaders.load_policy() if a.policy != "none" else None
+    strict = a.sofr_lag == "strict"
+    df = loaders.build_dataset(r_all, sofr, z, strict, policy, a.policy if policy is not None else "slope")
+    if policy is not None and restricted_ecm.stance_array(df) is None:
+        raise SystemExit("The MAS policy stance does not change inside the sample: nothing to estimate.")
+    R["policy"] = policy
     with_z = "z" in df
     lag_tab = restricted_ecm.select_lags(df, a.pmax, a.q, with_z)
     p = int(lag_tab["bic"].idxmin()) if str(a.p).lower() == "bic" else int(a.p)
@@ -78,7 +90,10 @@ def compute(a) -> dict:
              for lab, bd in (("no_break", None), ("break", break_date))}
     R["coint"] = pd.DataFrame({lab: {k: c_[k] for k in ("t", "p_boot_t_left", "cv5_t_left", "F", "p_boot_F", "cv5_F")}
                                for lab, c_ in coint.items()}).T.rename_axis("spec")
-    R["gate_nobreak"] = bool(R["egc_bic"] < 0.05 and R["coint"].loc["no_break", "p_boot_t_left"] < 0.05)
+    # Engle-Granger regresses SORA on SOFR only; with the policy stance in the anchor the gate is the ECM bootstrap test,
+    # which includes every level term (r, x, m)
+    ecm_ok = R["coint"].loc["no_break", "p_boot_t_left"] < 0.05
+    R["gate_nobreak"] = bool(ecm_ok if policy is not None else (R["egc_bic"] < 0.05 and ecm_ok))
 
     # ------------------------------------------------------------------ ECM estimates
     m_nb = restricted_ecm.fit_ecm(df, p, a.q, with_z)
@@ -96,6 +111,15 @@ def compute(a) -> dict:
         rows[lab] = {"F": fF["F"], "p_classical": fF["p_classical"], "p_hac": hh["p_hac_F"],
                      "p_boot": bt["p_boot_F"], "p_boot_fitted_a": bf["p_boot_F"]}
     R["nested"] = pd.DataFrame(rows).T.rename_axis("spec")
+
+    # ------------------------------------------------------------------ policy: does the MAS stance add to SOFR?
+    if policy is not None:
+        pt = {}
+        for lab, model, bd in (("no_break", m_nb, None), ("break", m_br, break_date)):
+            t_ = nested.policy_test(df, p, a.q, with_z, a.B, seed=seed, break_date=bd)
+            pt[lab] = {"coef_m_lag": model.fit.c("m_lag"), "beta2_policy_pp": model.beta2_policy * 100,
+                       "F": t_["F"], "p_boot": t_["p_boot_F"]}
+        R["policy_test"] = pd.DataFrame(pt).T.rename_axis("spec")
 
     # ------------------------------------------------------------------ race
     R["race"] = race.run_race(df, tuple(a.horizons), a.window, with_z, B=a.race_B, null="unit_root", p=p, q=a.q, seed=seed)
@@ -120,7 +144,9 @@ def compute(a) -> dict:
     R["grid"] = robustness.spec_grid(df, tuple(sorted({0, 2, 5, p})), (0, 1), with_z)
     starts = [d for d in ("2021-10-01", "2022-10-01", "2023-10-01", "2024-10-01")
               if pd.Timestamp(d) >= df.index[0] - pd.Timedelta(days=5)]
-    R["start_dates"] = robustness.start_date_sensitivity(r_all, sofr, z, starts, p, a.q, gh_lags=p)
+    R["start_dates"] = robustness.start_date_sensitivity(r_all, sofr, z, starts, p, a.q, gh_lags=p, policy=policy,
+                                                         stance_kind=a.policy if policy is not None else "slope",
+                                                         strict=strict)
     R["race_windows"] = robustness.race_window_grid(df, (250, 500, 750), tuple(a.horizons), with_z, p, a.q)
     return R
 
@@ -167,6 +193,22 @@ def headline(R: dict, a) -> pd.DataFrame:
                  ("race", f"rmse_bp_m1_h{h}", S.loc[h, "rmse_m1_bp"]),
                  ("race", f"cw_boot_p_m1_vs_m0_h{h}", S.loc[h, "p_boot M1 vs M0"])]
     rows.append(("race", "rw_best_at_every_horizon", R["rw_best_all"]))
+    pol = R.get("policy")
+    if pol is not None:
+        used = pol[pol.index <= df.index[-1]]
+        m = df["m"]
+        pt = R["policy_test"]
+        rows += [
+            ("policy", "coding", a.policy),
+            ("policy", "statements_in_sample", len(used)),
+            ("policy", "statements_unverified", int((~used["verified"]).sum())),
+            ("policy", "last_statement", str(used.index[-1].date()) if len(used) else "none"),
+            ("policy", "stance_changes_in_sample", int((m.diff().fillna(0) != 0).sum())),
+            ("policy", "beta2_pp_per_action_no_break", _est(R["st_nb"], "beta2_policy", 100)),
+            ("policy", "beta2_pp_per_action_break", _est(R["st_br"], "beta2_policy", 100)),
+            ("policy", "policy_boot_p_no_break", pt.loc["no_break", "p_boot"]),
+            ("policy", "policy_boot_p_break", pt.loc["break", "p_boot"]),
+        ]
     return pd.DataFrame(rows, columns=["section", "metric", "value"])
 
 
@@ -211,8 +253,12 @@ def save(R: dict, a, out: Path) -> pd.DataFrame:
     R["grid"].to_csv(out / "robust_spec_grid.csv", index=False)
     R["start_dates"].to_csv(out / "robust_start_dates.csv", index=False)
     R["race_windows"].to_csv(out / "robust_race_windows.csv", index=False)
-    provenance.write(out / "run_info.json", provenance.run_info(
-        R["df"], vars(a), {"p_used": R["p"], "break_date": str(R["break_date"].date()), "with_z": R["with_z"]}))
+    extra = {"p_used": R["p"], "break_date": str(R["break_date"].date()), "with_z": R["with_z"]}
+    if R.get("policy") is not None:
+        R["policy_test"].to_csv(out / "policy_test.csv")
+        R["df"]["m"].rename("stance").to_csv(out / "policy_stance_daily.csv")
+        extra |= {"policy_coding": a.policy, "policy_sha256": provenance._sha(loaders.POLICY_CSV)}
+    provenance.write(out / "run_info.json", provenance.run_info(R["df"], vars(a), extra))
     return h
 
 
@@ -222,7 +268,9 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     R = compute(a)
     h = save(R, a, out)
-    print(report.format_headline(h, "M1 (SOFR/FX-anchored Vasicek, ECM form) on SORA - headline numbers"))
+    title = ("M1 (SOFR/FX-anchored Vasicek, ECM form) on SORA" if a.policy == "none" else
+             f"M1 (SOFR + MAS policy stance ({a.policy}) anchored Vasicek, ECM form) on SORA")
+    print(report.format_headline(h, title + " - headline numbers"))
     if a.report:
         print("\n" + report.format_m1_report(R, a))
     print(f"\nAll tables saved in: {out}")

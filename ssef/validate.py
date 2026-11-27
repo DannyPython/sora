@@ -1,4 +1,4 @@
-"""Health check of the three data files (the project's 'database').
+"""Health check of the three data files (the project's 'database') and of the optional MAS policy-statement file.
 
     python check_data.py            # prints PASS / WARN / FAIL / INFO per check; exit code 1 on any FAIL
 
@@ -126,6 +126,55 @@ def check_file(name: str, data_dir: Path, asof: pd.Timestamp, stale_days: int = 
     return out, dates, val
 
 
+POLICY_FILE = "MAS_policy_statements.csv"
+POLICY_COLS = ["Date", "Type", "Slope", "Centre", "Width", "Verified", "Summary"]
+
+
+def check_policy(data_dir: Path, data_end=None, max_gap_days: int = 100) -> list:
+    """Checks of data/MAS_policy_statements.csv (only needed by run_m1.py --policy, so a missing file is INFO).
+    FAIL: bad header, dates, order or action codes. WARN: rows not verified against the MAS statements, or no statement
+    in the last `max_gap_days` before the end of the data (MAS has published quarterly since 2024)."""
+    out = []
+    add = lambda n, lvl, d: out.append(Check("POLICY", n, lvl, d))
+    path = Path(data_dir) / POLICY_FILE
+    if not path.exists():
+        add("file", "INFO", f"{POLICY_FILE} not present (only needed for run_m1.py --policy)")
+        return out
+    df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    if list(df.columns) != POLICY_COLS:
+        add("header", "FAIL", f"columns {list(df.columns)} != expected {POLICY_COLS}")
+        return out
+    add("header", "PASS", "as expected")
+    bad = df.index[~df["Date"].str.match(DATE_RE)]
+    if len(bad):
+        add("date format", "FAIL", f"{len(bad)} value(s) not dd/mm/yyyy, e.g. {_first(df.loc[bad, 'Date'])}")
+        return out
+    d = pd.to_datetime(df["Date"], format="%d/%m/%Y")
+    add("date format", "PASS", f"{len(df)} statements, {d.iloc[0]:%d %b %Y} to {d.iloc[-1]:%d %b %Y}")
+    add("dates unique and sorted", "PASS" if (d.is_monotonic_increasing and d.is_unique) else "FAIL",
+        "strictly increasing" if (d.is_monotonic_increasing and d.is_unique) else "dates repeat or are out of order")
+    codes = df[["Slope", "Centre", "Width"]].apply(lambda c: c.str.strip())
+    badc = ~codes.isin(("-1", "0", "1")).all(axis=1)
+    add("action codes", "FAIL" if badc.any() else "PASS",
+        f"rows {_first(df.loc[badc, 'Date'])} not in -1 / 0 / 1" if badc.any() else "Slope / Centre / Width all in -1 / 0 / 1")
+    badt = ~df["Type"].str.strip().isin(("scheduled", "off-cycle"))
+    if badt.any():
+        add("statement type", "WARN", f"rows {_first(df.loc[badt, 'Date'])}: Type should be 'scheduled' or 'off-cycle'")
+    unv = ~df["Verified"].str.strip().str.lower().isin(("yes", "true", "1"))
+    add("verified", "WARN" if unv.any() else "PASS",
+        f"{int(unv.sum())} of {len(df)} statements not yet checked against the MAS text (set Verified to yes once checked)"
+        if unv.any() else "every statement checked against the MAS text")
+    if data_end is not None and not badc.any():
+        gap = (pd.Timestamp(data_end) - d.iloc[-1]).days
+        add("coverage", "WARN" if gap > max_gap_days else "PASS",
+            f"last statement {d.iloc[-1]:%d %b %Y}, data end {pd.Timestamp(data_end):%d %b %Y} ({gap} days): "
+            + ("statements after it are probably missing (quarterly schedule)" if gap > max_gap_days else "up to date"))
+        s = codes["Slope"].astype(int)
+        add("actions", "INFO", f"slope: {int((s > 0).sum())} tightening(s), {int((s < 0).sum())} easing(s); "
+            f"re-centring: {int((codes['Centre'].astype(int) != 0).sum())}")
+    return out
+
+
 def validate_all(data_dir=DATA_DIR, asof=None, stale_days: int = 7) -> list:
     asof = pd.Timestamp.today() if asof is None else pd.Timestamp(asof)
     checks, dates = [], {}
@@ -150,6 +199,7 @@ def validate_all(data_dir=DATA_DIR, asof=None, stale_days: int = 7) -> list:
         spread = (max(ends.values()) - min(ends.values())).days
         add("series end dates", "WARN" if spread > 5 else "PASS",
             ", ".join(f"{k} {v:%d %b %Y}" for k, v in ends.items()) + f" (spread {spread} days)")
+    checks += check_policy(data_dir, dates["SORA"].max() if "SORA" in dates else None)
     return checks
 
 

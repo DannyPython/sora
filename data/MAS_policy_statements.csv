@@ -1,0 +1,16 @@
+Date,Type,Slope,Centre,Width,Verified,Summary
+14/10/2021,scheduled,1,0,0,no,Raise the slope slightly (from zero); width and centre unchanged
+25/01/2022,off-cycle,1,0,0,no,Raise the slope slightly; width and centre unchanged
+14/04/2022,scheduled,1,1,0,no,Re-centre up to the prevailing level and raise the slope slightly; width unchanged
+14/07/2022,off-cycle,0,1,0,no,Re-centre up to the prevailing level; slope and width unchanged
+14/10/2022,scheduled,0,1,0,no,Re-centre up to the prevailing level; slope and width unchanged
+14/04/2023,scheduled,0,0,0,no,Unchanged
+13/10/2023,scheduled,0,0,0,no,Unchanged
+29/01/2024,scheduled,0,0,0,no,Unchanged (first statement of the quarterly schedule)
+12/04/2024,scheduled,0,0,0,no,Unchanged
+26/07/2024,scheduled,0,0,0,no,Unchanged
+14/10/2024,scheduled,0,0,0,no,Unchanged
+24/01/2025,scheduled,-1,0,0,no,Reduce the slope slightly; width and centre unchanged
+14/04/2025,scheduled,-1,0,0,no,Reduce the slope slightly; width and centre unchanged
+30/07/2025,scheduled,0,0,0,no,Unchanged
+14/10/2025,scheduled,0,0,0,no,Unchanged

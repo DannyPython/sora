@@ -1,13 +1,16 @@
 """M1 in error-correction form (Blueprint v8c Sec. 5.2, eq. 8), estimated by OLS.
 
-    dr_i = c + a r_{i-1} + b x_{i-1} + sum_{j=0..q} d_j dx_{i-j} + g z_i + sum_{k=1..p} phi_k dr_{i-k} + e_i
+    dr_i = c + a r_{i-1} + b x_{i-1} [+ e m_{i-1}] + sum_{j=0..q} d_j dx_{i-j} + g z_i + sum_{k=1..p} phi_k dr_{i-k} + e_i
 
   a = lambda = -(1 - e^{-kappa dt}) ~ -kappa dt   (speed of adjustment, must lie in (-1, 0))
-  long-run anchor  r* = alpha + beta1 x,   alpha = -c/a,  beta1 = -b/a
-  z (FX return, I(0)) enters as a short-run term: g.  Levels-equivalent beta2 = -g/a  (see Blueprint 5.3)
+  long-run anchor  r* = alpha + beta1 x [+ beta2 m],   alpha = -c/a,  beta1 = -b/a,  beta2 = -e/a
+  z (FX return, I(0)) enters as a short-run term: g.  Levels-equivalent beta2_equiv = -g/a  (see Blueprint 5.3)
+  m (optional, column 'm' of the data) is the cumulative MAS policy stance (loaders.make_stance): a step series that
+  moves the ANCHOR at each MAS statement, so it enters the long-run relation like SOFR. beta2 = the change of the
+  anchor per policy action.
   p lags of dr absorb the negative daily autocorrelation (the ADF-style augmentation).
 
-M0 is the SAME regression with every SOFR and FX column dropped, on the SAME sample (see nested_columns):
+M0 is the SAME regression with every SOFR, FX and policy column dropped, on the SAME sample (see nested_columns):
     dr_i = c + a r_{i-1} + sum_{k=1..p} phi_k dr_{i-k} + e_i       (classical Vasicek on SORA alone, p lags)
 so H0 "M0 is enough" sets x_{i-1}, every dx and z to zero. p = 0 is the Proposal's AR(1).
 
@@ -27,9 +30,10 @@ from .ols import OLSFit, delta_se, fit_ols
 
 
 
-def _columns(r, x, z, p: int, q: int, with_z: bool, shift, idx, c: int):
+def _columns(r, x, z, p: int, q: int, with_z: bool, shift, idx, c: int, m=None):
     """ECM regressors for target rows idx. The same-day terms (dx, z) are taken c rows earlier: c = 0 in the
-    estimated ECM, c = 1 when forecasting (they are not known yet at the origin). x=None gives M0's columns."""
+    estimated ECM, c = 1 when forecasting (they are not known yet at the origin). x=None gives M0's columns.
+    m: optional policy stance; like the level of SOFR it enters as m_{i-1} (in a forecast: m at the origin)."""
     dr = np.r_[np.nan, np.diff(r)]
     cols, names = [np.ones(len(idx))], ["const"]
     cols.append(r[idx - 1]); names.append("r_lag")
@@ -38,6 +42,8 @@ def _columns(r, x, z, p: int, q: int, with_z: bool, shift, idx, c: int):
         cols.append(x[idx - 1]); names.append("x_lag")
     if shift is not None:
         cols.append(np.asarray(shift, float)[idx - 1]); names.append("shift")
+    if m is not None:
+        cols.append(np.asarray(m, float)[idx - 1]); names.append("m_lag")
     if x is not None:
         for j in range(q + 1):
             cols.append(dx[idx - j - c]); names.append(f"dx{j}")
@@ -48,21 +54,23 @@ def _columns(r, x, z, p: int, q: int, with_z: bool, shift, idx, c: int):
     return np.column_stack(cols), names
 
 
-def design_arrays(r, x, z, p: int, q: int, with_z: bool, shift=None):
+def design_arrays(r, x, z, p: int, q: int, with_z: bool, shift=None, m=None):
     """(y, X, names, s): y = dr over rows s..n-1; X columns in the order below. Pure arrays (fast).
-    shift: optional 0/1 array (level-shift dummy D); enters the long-run relation as D_{i-1}."""
+    shift: optional 0/1 array (level-shift dummy D); enters the long-run relation as D_{i-1}.
+    m: optional policy-stance array; enters the long-run relation as m_{i-1}."""
     s = max(p, q) + 1
     idx = np.arange(s, len(r))
-    X, names = _columns(r, x, z, p, q, with_z, shift, idx, 0)
+    X, names = _columns(r, x, z, p, q, with_z, shift, idx, 0, m)
     return np.diff(r)[idx - 1], X, names, s
 
 
-def origin_design(r, x, z, p: int, q: int, with_z: bool):
+def origin_design(r, x, z, p: int, q: int, with_z: bool, m=None):
     """(X, names, s): row j holds the regressors known at forecast origin T = s + j (T = s..n-1):
-    r_T, x_T, dx_{T-j}, z_T and dr_T..dr_{T-p+1}. Same column names as design_arrays, so nested_columns
-    gives M0. No level-shift column: a break date chosen from the full sample would leak the future."""
+    r_T, x_T, m_T, dx_{T-j}, z_T and dr_T..dr_{T-p+1}. Same column names as design_arrays, so nested_columns
+    gives M0. No level-shift column: a break date chosen from the full sample would leak the future. The policy
+    stance m IS allowed: m_T only counts MAS statements published before T (loaders.make_stance)."""
     s = max(p, q + 1 if x is not None else 0)
-    X, names = _columns(r, x, z, p, q, with_z and z is not None, None, np.arange(s, len(r)) + 1, 1)
+    X, names = _columns(r, x, z, p, q, with_z and z is not None, None, np.arange(s, len(r)) + 1, 1, m)
     return X, names, s
 
 
@@ -70,18 +78,29 @@ def shift_dummy(df: pd.DataFrame, break_date):
     return None if break_date is None else (df.index >= pd.Timestamp(break_date)).astype(float)
 
 
+def stance_array(df: pd.DataFrame):
+    """The policy stance column 'm' as an array, or None when the data have none or it never changes in this sample
+    (a constant stance is collinear with the regression constant and carries no information)."""
+    if "m" not in df:
+        return None
+    m = df["m"].to_numpy(float)
+    return m if np.ptp(m) > 0 else None
+
+
 def design(df: pd.DataFrame, p: int = 2, q: int = 0, with_z: bool = True, break_date=None):
     with_z = with_z and "z" in df
     z = df["z"].to_numpy() if with_z else None
-    y, X, names, s = design_arrays(df["r"].to_numpy(), df["x"].to_numpy(), z, p, q, with_z, shift_dummy(df, break_date))
+    y, X, names, s = design_arrays(df["r"].to_numpy(), df["x"].to_numpy(), z, p, q, with_z, shift_dummy(df, break_date),
+                                   stance_array(df))
     idx = df.index[s:]
     return pd.Series(y, index=idx, name="dr"), pd.DataFrame(X, index=idx, columns=names)
 
 
 def nested_columns(names):
-    """Columns removed to get M0 from M1: every SOFR (level and changes) and FX column. The level-shift column
-    'shift' is never removed: an M0 allowed one regime change in its mean is the fair null once a break is admitted."""
-    return [c for c in names if c in ("x_lag", "z") or c.startswith("dx")]
+    """Columns removed to get M0 from M1: every SOFR (level and changes), FX and policy-stance column (the external
+    anchor of the Proposal, H0: beta1 = beta2 = 0). The level-shift column 'shift' is never removed: an M0 allowed one
+    regime change in its mean is the fair null once a break is admitted."""
+    return [c for c in names if c in ("x_lag", "z", "m_lag") or c.startswith("dx")]
 
 
 @dataclass(frozen=True)
@@ -100,6 +119,14 @@ class M1ECM:
     @property
     def level_shift(self) -> float:        # long-run shift of the anchor after the break: -d/a
         return -self.fit.c("shift") / self.a if (self.has_shift and self.a < 0) else np.nan
+
+    @property
+    def has_policy(self) -> bool:
+        return "m_lag" in self.fit.names
+
+    @property
+    def beta2_policy(self) -> float:        # long-run move of the anchor per MAS policy action: -e/a
+        return -self.fit.c("m_lag") / self.a if (self.has_policy and self.a < 0) else np.nan
 
     @property
     def a(self) -> float:
@@ -162,11 +189,14 @@ class M1ECM:
         if self.with_z:
             ig = names.index("z")
             fns["beta2_equiv"] = lambda c: -c[ig] / c[ia]
+        if self.has_policy:
+            im = names.index("m_lag")
+            fns["beta2_policy"] = lambda c: -c[im] / c[ia]
         if self.has_shift:
             isf = names.index("shift")
             fns["level_shift"] = lambda c: -c[isf] / c[ia]
         vals = {"kappa": self.kappa, "alpha": self.alpha, "beta1": self.beta1, "beta2_equiv": self.beta2_equiv,
-                "level_shift": self.level_shift}
+                "beta2_policy": self.beta2_policy, "level_shift": self.level_shift}
         rows = {}
         for k, fn in fns.items():
             se = delta_se(fn, f.coef, V) if self.valid else np.nan

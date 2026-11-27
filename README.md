@@ -9,6 +9,7 @@ M0 = classical Vasicek (constant long-run mean). M1 = the long-run level moves w
 pip install -r requirements.txt
 python run_m0.py              # M0: gate, calibration, forecasts      -> results/m0/
 python run_m1.py              # M1: gate, ECM, valid tests, race      -> results/m1/   (about 30 s; --fast for 8 s)
+python run_m1.py --policy slope   # M1 with the MAS policy stance in the anchor -> results/m1_policy_slope/
 python run_backtest.py        # VaR backtest RW vs M0 vs M1            -> results/backtest/ (about 10 s; --report for the text)
 python run_density.py         # predictive-density validation RW vs M0 vs M1 -> results/density/ (a few seconds)
 python run_evt.py             # EVT tail validation of the M0 / M1 residuals  -> results/evt/ (about 1 min; --fast for 15 s)
@@ -24,14 +25,14 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
 
 | Path | Role |
 |---|---|
-| `ssef/loaders.py` | All loaders (SORA, SOFR, USD/SGD), the as-of SOFR merge on publication dates, `build_dataset`, data checks |
+| `ssef/loaders.py` | All loaders (SORA, SOFR, USD/SGD, MAS policy statements), the as-of SOFR merge on publication dates, the MAS policy stance (`make_stance`), `build_dataset`, data checks |
 | `ssef/ols.py` | The one OLS routine (HAC, nested F, delta method). M0 is M1 with columns dropped |
 | `ssef/m0.py` | M0: calibration (AR(1) + p lagged changes, the same M0 as the ECM), structural parameters, delta-method CIs, exact simulator (forecasts live in `race.py`) |
 | `ssef/gate.py` | M0 gate: ADF/KPSS, `adf_gate` (c1 with bootstrap CI; `p=0` is the pure AR(1)) |
 | `ssef/report.py` | M0 plain-language report (headline is the bootstrap view when the gate fails) |
-| `ssef/restricted_ecm.py` | M1 error-correction regression, level shift, lag selection; M0 = the same regression with columns dropped |
+| `ssef/restricted_ecm.py` | M1 error-correction regression, level shift, optional MAS policy stance in the anchor, lag selection; M0 = the same regression with columns dropped |
 | `ssef/cointegration.py` | M1 gate: unit roots, Engle-Granger over lags/trend, Gregory-Hansen, slope stability |
-| `ssef/nested.py` | Bootstrap tests valid with an I(1) regressor (anchor test, ECM cointegration test) |
+| `ssef/nested.py` | Bootstrap tests valid with an I(1) regressor (anchor test, ECM cointegration test, policy-stance test) |
 | `ssef/race.py` | Random walk vs M0 vs M1 at 1/20/60 days, bootstrap Clark-West |
 | `ssef/backtest.py` | VaR backtest (Proposal 4.7): 95/99% VaR of the SORA level from RW/M0/M1 (normal, historical, EVT-GPD tails), Kupiec, Christoffersen, tick-loss head-to-head (Giacomini-White), power |
 | `ssef/density.py` | Predictive-density validation (Proposal 4.7): PIT of the VaR backtest's predictive distributions, KS, Berkowitz, bias / width / serial dependence / clustering, tail shares |
@@ -43,8 +44,8 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
 | `ssef/validate.py`, `check_data.py` | Data validation |
 | `run_m0.py`, `run_m1.py`, `run_backtest.py`, `run_density.py`, `run_evt.py`, `run_validation.py` | Reproducible drivers (`run_validation.py` is opt-in, slow) |
 | `updaters/`, `update_all.py` | Data refresh from MAS and the NY Fed (see `data/README.md`) |
-| `data/` | The three daily series and their data dictionary (`data/README.md`) |
-| `tests/` | `test_m0.py`, `test_m1.py`, `test_backtest.py`, `test_density.py`, `test_evt.py`, `test_fast_boot.py`, `test_validate_tests.py`, `test_run_validation.py`, `test_data.py` |
+| `data/` | The three daily series, the MAS policy statements, and their data dictionary (`data/README.md`) |
+| `tests/` | `test_m0.py`, `test_m1.py`, `test_policy.py`, `test_backtest.py`, `test_density.py`, `test_evt.py`, `test_fast_boot.py`, `test_validate_tests.py`, `test_run_validation.py`, `test_data.py` |
 | `README_M1.md` | M1 notes and open decisions |
 
 ## Conventions
@@ -53,6 +54,23 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
 * SOFR is used only after its publication date (`strict` by default); FX return `z > 0` means the SGD weakened.
 * The linear Gaussian models allow negative rates.
 * Every random step is seeded; every run writes `run_info.json` with the data hashes and the git commit.
+
+## MAS policy stance (`run_m1.py --policy slope|all`)
+
+* Proposal 4.3.2 lets the anchor move with SOFR and exchange-rate pressure. The realised daily FX return z is mostly noise;
+  MAS sets the exchange-rate path through the slope of the S$NEER band, so `--policy` adds that stance to the anchor:
+  r* = alpha + beta1 SOFR + beta2 STANCE. STANCE = running sum of the MAS actions in `data/MAS_policy_statements.csv`
+  (`slope`: slope changes, the primary coding, chosen before looking at results; `all`: slope + re-centring).
+* M0 drops the stance with SOFR and FX (H0: beta1 = beta2 = 0). `nested.policy_test` asks the narrower question: does the
+  stance add anything once SOFR is in (bootstrap, null = M1 without the stance)?
+* No look-ahead: a statement counts from the day after it is published (`--sofr-lag same-day`: from its own day). The dates
+  come from MAS, not from the data, so unlike the Gregory-Hansen break the stance can enter the out-of-sample race.
+* In a rolling window where the stance never changes its effect cannot be estimated: the race then sets it to 0 for that
+  origin (needs 20 rows on each side of the latest stance, `race.MIN_POLICY_OBS`).
+* Gates: Engle-Granger and Gregory-Hansen use SOFR only; with `--policy` the no-break gate is the ECM bootstrap test, which
+  includes the stance as a level term.
+* **Every row of the policy file is marked `Verified = no`, and statements after Oct 2025 are missing**: `check_data.py` warns
+  until they are checked against the MAS Monetary Policy Statements.
 
 ## VaR backtest (`run_backtest.py`)
 

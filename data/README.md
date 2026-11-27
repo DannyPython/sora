@@ -1,6 +1,6 @@
 # Data dictionary
 
-Three daily series, all in `data/`, all CSV with `dd/mm/yyyy` dates. Refresh with `python update_all.py`
+Three daily series and one event file, all in `data/`, all CSV with `dd/mm/yyyy` dates. Refresh with `python update_all.py`
 (keys in `.env`, see `.env.example`) and verify with `python check_data.py`.
 
 | File | Columns | Unit | Source | Calendar |
@@ -8,6 +8,7 @@ Three daily series, all in `data/`, all CSV with `dd/mm/yyyy` dates. Refresh wit
 | `Domestic_Interest_Rates_clean.csv` | `SORA Value Date`, `SORA Publication Date`, `SORA` | % per annum | MAS API (domestic interest rates, daily) | Singapore business days |
 | `SOFR_clean.csv` | `SOFR Effective Date`, `SOFR Publication Date`, `SOFR` | % per annum | NY Fed Markets Data API (public) | US business days |
 | `USDSGD_clean.csv` | `Date`, `USD/SGD` | SGD per 1 USD, end of day | MAS API (exchange rates, end of period, daily) | Singapore business days |
+| `MAS_policy_statements.csv` | `Date`, `Type`, `Slope`, `Centre`, `Width`, `Verified`, `Summary` | -1 / 0 / +1 per action (ease / unchanged / tighten; Width +1 = wider) | MAS Monetary Policy Statements, typed in by hand | Announcement dates |
 
 ## Conventions that matter for the analysis
 
@@ -21,6 +22,15 @@ Three daily series, all in `data/`, all CSV with `dd/mm/yyyy` dates. Refresh wit
 * **FX sign.** USD/SGD is SGD per USD, so a positive daily return `z` means the SGD weakened.
 * **Study window.** All three start on 1 Oct 2021 (`START_DATE` in each updater). The series end on different days
   because they are refreshed at different times; `check_data.py` warns if they drift more than 5 days apart.
+
+## MAS policy statements
+
+* One row per Monetary Policy Statement (scheduled or off-cycle). `Slope` = change in the rate of appreciation of the S$NEER
+  band, `Centre` = re-centring of its mid-point (+1 up), `Width` = change in its width. Only used by `run_m1.py --policy`.
+* **Hand-entered and not yet verified** (`Verified = no` on every row). Check each row against the MAS statement and set
+  `Verified` to `yes`. Statements after 14 Oct 2025 still need adding (MAS has published quarterly since Jan 2024); a missing
+  *unchanged* statement does not change the stance, a missing move does.
+* Timing: MAS publishes at 8am Singapore time. `make_stance` counts a statement from the next day by default (`strict`).
 
 ## Known caveats
 

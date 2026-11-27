@@ -31,13 +31,15 @@ def spec_grid(df: pd.DataFrame, ps=(0, 1, 2, 5), qs=(0, 1), with_z: bool = True,
     return pd.DataFrame(rows)
 
 
-def start_date_sensitivity(r, sofr, z, starts, p: int = 2, q: int = 0, gh_lags: int = 5, gh_sim: int = 0) -> pd.DataFrame:
-    """Re-run the gate and the ECM on shorter windows (later start dates)."""
+def start_date_sensitivity(r, sofr, z, starts, p: int = 2, q: int = 0, gh_lags: int = 5, gh_sim: int = 0,
+                           policy=None, stance_kind: str = "slope", strict: bool = True) -> pd.DataFrame:
+    """Re-run the gate and the ECM on shorter windows (later start dates). With `policy` the ECM includes the MAS stance
+    (dropped automatically when it does not change in a window)."""
     rows = []
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         for s in starts:
-            d = build_dataset(r[r.index >= pd.Timestamp(s)], sofr, z)
+            d = build_dataset(r[r.index >= pd.Timestamp(s)], sofr, z, strict, policy, stance_kind)
             eg_c = C.engle_granger(d.r, d.x, lags=[], trends=("c",)).iloc[0]
             eg_ct = C.engle_granger(d.r, d.x, lags=[], trends=("ct",)).iloc[0]
             gh = C.gregory_hansen(d.r, d.x, "C", gh_lags, n_sim=gh_sim, dates=d.index, step=2)
@@ -46,7 +48,7 @@ def start_date_sensitivity(r, sofr, z, starts, p: int = 2, q: int = 0, gh_lags: 
                          "EG_p_trend(BIC)": eg_ct["p_value"], "GH_C_stat": gh["stat"],
                          "GH_break": gh["break_date"].date(), "GH_p": gh.get("p_value", np.nan),
                          "slope_r_on_x": C.slope_stability(d, windows=())["full"], "a": m.a, "kappa": m.kappa,
-                         "beta1_longrun": m.beta1})
+                         "beta1_longrun": m.beta1} | ({"beta2_policy": m.beta2_policy} if policy is not None else {}))
     return pd.DataFrame(rows)
 
 
