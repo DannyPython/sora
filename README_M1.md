@@ -1,7 +1,7 @@
 # M1 package (ssef) - policy-anchored Vasicek in error-correction form
 
 Scope: the M1 work only (ECM, valid nested test, cointegration gate, out-of-sample race, M1 noise, robustness).
-Not included: M0 report/headline, EVT, VaR backtests, S-REIT step, updaters (see "Left for others").
+EVT, VaR backtests, density checks and the M0 report are described in the main README; the S-REIT step is not built yet.
 
 ## Install and run
 
@@ -45,7 +45,7 @@ main README), `--B 999`, `--window 500`, `--horizons 1 20 60`.
 
 ## Still open (needs a decision or someone else's work)
 
-* Conditional EVT (GARCH filter first) and the S-REIT repricing-gap step. (VaR backtests: done, `run_backtest.py`.)
+* The S-REIT repricing-gap step. (VaR backtests, conditional GARCH-t VaR and conditional EVT: done, see the main README.)
 * **Rotate the two MAS API keys that are in the git history** (the updaters no longer contain keys, but the old
   commits still do), then put the new ones in `.env`.
 * Anchor variable: adding forward points would make CIP hold by construction; settle with the mentor first. The MAS policy

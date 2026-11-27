@@ -214,8 +214,9 @@ def test_backtest_driver_runs_and_is_reproducible(tmp_path):
     args = [sys.executable, str(ROOT / "run_backtest.py"), "--horizons", "1", "--power-sims", "200", "--no-robust"]
     for d in ("a", "b"):
         subprocess.run(args + ["--out", str(tmp_path / d)], check=True, capture_output=True, cwd=ROOT)
-    for f in ("headline.csv", "backtest_coverage.csv", "backtest_tick_loss.csv", "power_christoffersen.csv"):
+    for f in ("headline.csv", "backtest_coverage.csv", "backtest_tick_loss.csv", "power_christoffersen.csv",
+              "garch_params_h1.csv", "backtest_conditional_vs_unconditional.csv"):
         assert (tmp_path / "a" / f).read_text() == (tmp_path / "b" / f).read_text()
     cov = pd.read_csv(tmp_path / "a" / "backtest_coverage.csv")
-    assert set(cov["model"]) == {"rw", "m0", "m1"} and set(cov["method"]) == {"normal", "hs", "evt"}
+    assert set(cov["model"]) == {"rw", "m0", "m1"} and set(cov["method"]) == {"normal", "hs", "evt", "garch", "cevt"}
     assert (tmp_path / "a" / "run_info.json").exists() and (tmp_path / "a" / "var_forecasts_h1.csv").exists()

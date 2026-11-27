@@ -13,6 +13,8 @@ Method
   is uniform on (0, 1) if the distribution is right. Two predictive cdfs, as in the VaR backtest:
         normal      Phi((y - f) / s)                       (the Vasicek Gaussian assumption)
         empirical   rank of (y - f) among the window residuals (no distribution assumed)
+  and, at the 1-day horizon, a CONDITIONAL one (ssef/garch.py, the VaR backtest's 'garch' method):
+        garch       t_nu cdf of (y - f) / sigma_{T+1}, sigma from a GARCH(1,1)-t of the window residuals
   and z = Phi^{-1}(PIT) is iid N(0, 1) if the model is right. Reported per model and predictive cdf:
         KS            Kolmogorov-Smirnov test of PIT ~ U(0,1)
         mean_z, sd_z  bias (mean_z < 0: the forecasts run ABOVE the outcomes) and width (sd_z < 1: the distribution is
@@ -36,18 +38,25 @@ from scipy import stats
 from statsmodels.stats.diagnostic import acorr_ljungbox
 
 from . import backtest as bt
+from . import garch as G
+from .restricted_ecm import stance_array
 
 KINDS = ("normal", "empirical")
+CKINDS = ("garch",)            # conditional predictive cdf, 1-day horizon only
 BINS = 10
 
 
 # ------------------------------------------------------------------ PIT
-def pit_values(pred: bt.Predictive, actual) -> dict:
+def pit_values(pred: bt.Predictive, actual, parts: dict | None = None) -> dict:
     """{'normal': PIT, 'empirical': PIT} of the held-out values `actual` (same units as pred.f), one per origin.
-    The empirical PIT is (number of window residuals <= error + 0.5) / (window + 1), always strictly inside (0, 1)."""
+    The empirical PIT is (number of window residuals <= error + 0.5) / (window + 1), always strictly inside (0, 1).
+    With `parts` (backtest.conditional_parts) also 'garch': the GARCH(1,1)-t predictive cdf."""
     err = np.asarray(actual, float) - pred.f
-    return {"normal": stats.norm.cdf(err / pred.s),
-            "empirical": ((pred.e <= err[:, None]).sum(axis=1) + 0.5) / (pred.e.shape[1] + 1)}
+    out = {"normal": stats.norm.cdf(err / pred.s),
+           "empirical": ((pred.e <= err[:, None]).sum(axis=1) + 0.5) / (pred.e.shape[1] + 1)}
+    if parts is not None:
+        out["garch"] = np.clip(G.t_cdf(err / parts["sig_next"], parts["nu"]), 1e-12, 1 - 1e-12)
+    return out
 
 
 # ------------------------------------------------------------------ tests on z
@@ -107,7 +116,7 @@ def density_table(pits: dict, models=("rw", "m0", "m1"), alpha: float = 0.05) ->
     """One row per (model, predictive cdf) from {(model, kind): PIT array}."""
     rows = []
     for m in models:
-        for kind in KINDS:
+        for kind in [k for k in (*KINDS, *CKINDS) if (m, k) in pits]:
             pit = np.asarray(pits[(m, kind)], float)
             z = stats.norm.ppf(pit)
             b = berkowitz(z)
@@ -129,14 +138,16 @@ def pit_histogram(pits: dict, bins: int = BINS) -> pd.DataFrame:
 
 
 def compute_pit(df: pd.DataFrame, h: int = 1, window: int = 500, with_z: bool = True, p: int = 0, q: int = 0,
-                step: int | None = None) -> tuple[dict, dict]:
-    """(pits, info): PITs {(model, kind): array} for RW, M0, M1 at horizon h, from the VaR backtest's predictive sets."""
+                step: int | None = None, conditional: bool = False) -> tuple[dict, dict]:
+    """(pits, info): PITs {(model, kind): array} for RW, M0, M1 at horizon h, from the VaR backtest's predictive sets.
+    conditional=True adds the GARCH predictive cdf at h = 1. A policy column 'm' in df enters M1."""
     with_z = with_z and "z" in df
     ps = bt.predictive_sets(df["r"].to_numpy(), df["x"].to_numpy(), df["z"].to_numpy() if with_z else None, h, window,
-                            with_z, p, q, h if step is None else step)
+                            with_z, p, q, h if step is None else step, stance_array(df))
     pits = {}
     for m, pred in ps["models"].items():
-        for kind, v in pit_values(pred, ps["actual"]).items():
+        parts = bt.conditional_parts(pred) if (conditional and h == 1) else None
+        for kind, v in pit_values(pred, ps["actual"], parts).items():
             pits[(m, kind)] = v
     idx = df.index[ps["T"] + h]
     return pits, {"dates": idx, "N": len(idx), "h": h}

@@ -18,6 +18,12 @@ Three ways to turn the window's residuals into a quantile (`method`):
            day, so it is the fixed upper `tail_frac` of the window (default 10%, i.e. 50 exceedances out of 500).
   Standardisation by each model's own s keeps the tail comparison fair (Proposal 4.6): M1's extra regressors shrink
   the raw residuals mechanically.
+Two CONDITIONAL methods (1-day horizon only; ssef/garch.py), for the breach clustering the three above cannot follow:
+  garch  : f + sigma_{T+1} * t_nu quantile, sigma from a GARCH(1,1)-t of the window's residuals
+  cevt   : f + sigma_{T+1} * GPD quantile of the GARCH-standardised window residuals (McNeil-Frey 2000, the full
+           two-step conditional EVT). The GARCH parameters are re-estimated every `refit` origins (warm start) and the
+           volatility is filtered every day; only the window's residuals are used (no look-ahead).
+  For h > 1 the window holds overlapping h-day residuals, for which a daily GARCH is not the right model: skipped.
 
 No look-ahead: the window only holds pairs whose target is already observed at T (t + h <= T), exactly as in the
 race; the level-shift dummy is not used (a break date picked from the full sample would leak the future).
@@ -45,12 +51,15 @@ import pandas as pd
 from scipy import stats
 from scipy.special import xlogy
 
-from .race import _nw_t
-from .restricted_ecm import nested_columns, origin_design
+from . import garch as G
+from .race import MIN_POLICY_OBS, _nw_t, step_support
+from .restricted_ecm import nested_columns, origin_design, stance_array
 
 LEVELS = (0.95, 0.99)
 TAILS = ("up", "down")
 METHODS = ("normal", "hs", "evt")
+CMETHODS = ("garch", "cevt")         # conditional (GARCH-filtered) methods, h = 1 only
+REFIT = 20                           # re-estimate the GARCH every REFIT origins
 MODELS = ("rw", "m0", "m1")
 PAIRS = (("M0 vs RW", "rw", "m0"), ("M1 vs RW", "rw", "m1"), ("M1 vs M0", "m0", "m1"))
 
@@ -76,41 +85,50 @@ def origins(n: int, h: int, window: int, step: int = 1) -> np.ndarray:
     return np.arange(window + h - 1, n - h, step)
 
 
-def rolling_predictive(R, X, h: int, window: int, step: int = 1) -> Predictive:
+def rolling_predictive(R, X, h: int, window: int, step: int = 1, steps=()) -> Predictive:
     """OLS of R[t + h] on X[t] over the `window` pairs with t + h <= T, for every origin T. X=None is the random
-    walk (forecast R[T], residuals R[t + h] - R[t], nothing estimated). Same windows as race._rolling."""
+    walk (forecast R[T], residuals R[t + h] - R[t], nothing estimated). Same windows as race._rolling, including its
+    rule for step regressors (`steps`, the policy stance): dropped from windows that cannot identify them."""
     R = np.asarray(R, float)
     n = len(R)
     T = origins(n, h, window, step)
     y = R[h:]                                       # y[t] = R[t + h]
     k = 0 if X is None else X.shape[1]
+    keep = np.ones((len(T), k), bool)
+    for c in steps:
+        keep[:, c] = step_support(X[:, c], T, h, window, MIN_POLICY_OBS)
     f, s = np.empty(len(T)), np.empty(len(T))
     E = np.empty((len(T), window))
     for j, t0 in enumerate(T):
         rows = np.arange(t0 - h - window + 1, t0 - h + 1)
         if X is None:
             e, f[j] = y[rows] - R[rows], R[t0]
+            kj = 0
         else:
-            b = np.linalg.lstsq(X[rows], y[rows], rcond=None)[0]
-            e, f[j] = y[rows] - X[rows] @ b, X[t0] @ b
-        s[j] = np.sqrt(e @ e / (window - k))
-        E[j] = e * np.sqrt(window / (window - k))
+            cols = keep[j]
+            b = np.linalg.lstsq(X[rows][:, cols], y[rows], rcond=None)[0]
+            e, f[j] = y[rows] - X[rows][:, cols] @ b, X[t0, cols] @ b
+            kj = int(cols.sum())
+        s[j] = np.sqrt(e @ e / (window - kj))
+        E[j] = e * np.sqrt(window / (window - kj))
     return Predictive(T, f, s, E, k)
 
 
 def predictive_sets(r, x, z, h: int, window: int = 500, with_z: bool = True, p: int = 0, q: int = 0,
-                    step: int = 1) -> dict:
+                    step: int = 1, m=None) -> dict:
     """RW, M0 and M1 predictive information at horizon h (x=None: RW and M0 only). Columns exactly as in
-    race.direct_forecasts (M0 = M1 minus nested_columns). Computation in percent; 'scale' converts back."""
+    race.direct_forecasts (M0 = M1 minus nested_columns; m = optional policy stance). Computation in percent;
+    'scale' converts back."""
     pct = lambda v: None if v is None else np.asarray(v, float) * 100.0
     R = pct(r)
-    X1, names, s0 = origin_design(R, pct(x), pct(z) if with_z else None, p, q, with_z)
+    X1, names, s0 = origin_design(R, pct(x), pct(z) if with_z else None, p, q, with_z,
+                                  None if (m is None or x is None) else np.asarray(m, float))
     m0_cols = [i for i, nm in enumerate(names) if nm not in nested_columns(names)]
     Rs = R[s0:]
     out = {"rw": rolling_predictive(Rs, None, h, window, step),
            "m0": rolling_predictive(Rs, X1[:, m0_cols], h, window, step)}
     if x is not None:
-        out["m1"] = rolling_predictive(Rs, X1, h, window, step)
+        out["m1"] = rolling_predictive(Rs, X1, h, window, step, [names.index("m_lag")] if "m_lag" in names else [])
     T = out["m0"].T
     return {"models": out, "T": T + s0, "actual": Rs[T + h], "scale": 0.01}
 
@@ -162,6 +180,53 @@ def evt_quantiles(U: np.ndarray, probs, tail_frac: float = 0.10, fit: str = "pwm
     return out
 
 
+# ------------------------------------------------------------------ conditional (GARCH-filtered) predictive
+def conditional_parts(pred: Predictive, refit: int = REFIT) -> dict:
+    """GARCH(1,1)-t on each origin's window residuals (in time order): 'sig_next' = sigma for the target day,
+    'nu' = the t degrees of freedom, 'Z' = window residuals divided by their filtered sigma, 'params' = one row per
+    re-estimation ('j' = position of the origin in pred.T). Re-estimated every `refit` origins with a warm start; filtered at every origin."""
+    n = len(pred.T)
+    sig_next, nu = np.empty(n), np.empty(n)
+    Z = np.empty_like(pred.e)
+    fit, rows = None, []
+    for j in range(n):
+        e = pred.e[j]
+        if fit is None or j % refit == 0:
+            try:
+                fit = G.fit_garch_t(e, start=fit)
+            except (RuntimeError, ValueError):
+                if fit is None:
+                    raise
+            rows.append({"j": j} | fit.as_dict())
+        sig, sig_next[j] = fit.filter(e)
+        Z[j] = e / sig
+        nu[j] = fit.nu
+    return {"sig_next": sig_next, "nu": nu, "Z": Z, "params": pd.DataFrame(rows)}
+
+
+def conditional_var_table(pred: Predictive, levels=LEVELS, methods=CMETHODS, tail_frac: float = 0.10,
+                          gpd: str = "pwm", parts: dict | None = None, refit: int = REFIT) -> dict:
+    """{(method, tail, level): VaR array} for the conditional methods 'garch' and 'cevt' (1-day horizon)."""
+    parts = conditional_parts(pred, refit) if parts is None else parts
+    sn, nu = parts["sig_next"], parts["nu"]
+    probs = [1.0 - L for L in levels]
+    out = {}
+    for method in methods:
+        for tail in TAILS:
+            sgn = 1.0 if tail == "up" else -1.0
+            if method == "cevt":
+                ev = evt_quantiles(sgn * parts["Z"], probs, tail_frac, gpd)
+            for L in levels:
+                if method == "garch":
+                    q = G.t_ppf(L, nu) * sn
+                elif method == "cevt":
+                    q = ev[1.0 - L] * sn
+                else:
+                    raise ValueError(f"unknown conditional method {method}")
+                out[(method, tail, L)] = pred.f + sgn * q
+    return out
+
+
 # ------------------------------------------------------------------ VaR forecasts
 def var_table(pred: Predictive, levels=LEVELS, methods=METHODS, tail_frac: float = 0.10,
               gpd: str = "pwm") -> dict:
@@ -188,18 +253,27 @@ def var_table(pred: Predictive, levels=LEVELS, methods=METHODS, tail_frac: float
 
 def var_forecasts(df: pd.DataFrame, h: int = 1, window: int = 500, with_z: bool = True, p: int = 0, q: int = 0,
                   levels=LEVELS, methods=METHODS, tail_frac: float = 0.10, gpd: str = "pwm",
-                  step: int | None = None) -> pd.DataFrame:
+                  step: int | None = None, conditional: bool = False, refit: int = REFIT,
+                  garch_params: dict | None = None) -> pd.DataFrame:
     """Long table, one row per (target date, model, method, tail, level): origin, actual, forecast, var, hit.
-    Rates in decimals. step defaults to h (non-overlapping origins)."""
+    Rates in decimals. step defaults to h (non-overlapping origins). conditional=True adds the GARCH methods
+    (CMETHODS) when h = 1; pass a dict as `garch_params` to receive the GARCH estimates per model.
+    A policy-stance column 'm' in df enters M1 (as in the race)."""
     with_z = with_z and "z" in df
     r, x = df["r"].to_numpy(), df["x"].to_numpy()
     z = df["z"].to_numpy() if with_z else None
-    ps = predictive_sets(r, x, z, h, window, with_z, p, q, h if step is None else step)
+    ps = predictive_sets(r, x, z, h, window, with_z, p, q, h if step is None else step, stance_array(df))
     sc, T, act = ps["scale"], ps["T"], ps["actual"] * ps["scale"]
     idx = df.index
     frames = []
     for model, pred in ps["models"].items():
-        for (method, tail, L), v in var_table(pred, levels, methods, tail_frac, gpd).items():
+        table = var_table(pred, levels, methods, tail_frac, gpd)
+        if conditional and h == 1:
+            parts = conditional_parts(pred, refit)
+            table |= conditional_var_table(pred, levels, CMETHODS, tail_frac, gpd, parts)
+            if garch_params is not None:
+                garch_params[model] = parts["params"].assign(origin=idx[T[parts["params"]["j"].to_numpy()]])
+        for (method, tail, L), v in table.items():
             v = v * sc
             hit = act > v if tail == "up" else act < v
             frames.append(pd.DataFrame({"date": idx[T + h], "origin": idx[T], "h": h, "model": model,
@@ -307,6 +381,26 @@ def tick_loss_test(fc: pd.DataFrame) -> pd.DataFrame:
                 row[f"gw_t {name}"] = t
                 row[f"p {name}"] = float(stats.norm.sf(t))
         rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def method_tick_test(fc: pd.DataFrame, base: str = "evt", alt: str = "cevt") -> pd.DataFrame:
+    """Same model, two ways to build its VaR: mean tick loss of `base` and `alt` and the Giacomini-White t-statistic of
+    d = loss_base - loss_alt (H1: E[d] > 0, `alt` is better), one-sided p. Answers 'does the GARCH filter help?'."""
+    rows = []
+    sub = fc[fc["method"].isin((base, alt))]
+    for (h, model, tail, L), g in sub.groupby(["h", "model", "tail", "level"], sort=False):
+        w = g.pivot(index="date", columns="method", values="var")
+        if base not in w or alt not in w:
+            continue
+        tau = L if tail == "up" else 1.0 - L
+        a = g.drop_duplicates("date").set_index("date")["actual"].reindex(w.index)
+        d = np.asarray(tick_loss(a, w[base], tau) - tick_loss(a, w[alt], tau))
+        t = _nw_t(d, nw_lags(len(d))) if np.any(d != 0) else 0.0
+        rows.append({"h": h, "model": model, "tail": tail, "level": L, "N": len(w), "base": base, "alt": alt,
+                     f"loss_{base}_bp": float(np.mean(tick_loss(a, w[base], tau)) * 1e4),
+                     f"loss_{alt}_bp": float(np.mean(tick_loss(a, w[alt], tau)) * 1e4),
+                     "gw_t": t, "p_alt_better": float(stats.norm.sf(t))})
     return pd.DataFrame(rows)
 
 

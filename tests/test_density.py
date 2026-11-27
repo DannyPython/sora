@@ -148,7 +148,9 @@ def test_run_density_writes_every_table(tmp_path):
     R = run_density.main(["--horizons", "1", "20", "--out", str(tmp_path)])
     for h in (1, 20):
         t = R["tables"][h]
-        assert len(t) == 6 and t["N"].eq(R["n"][h]).all() and t["KS_p"].between(0, 1).all()
+        kinds = {"normal", "empirical"} | ({"garch"} if h == 1 else set())           # the GARCH cdf is 1-day only
+        assert set(t["predictive"]) == kinds and len(t) == 3 * len(kinds)
+        assert t["N"].eq(R["n"][h]).all() and t["KS_p"].between(0, 1).all()
         assert (R["hist"][h].sum() == R["n"][h]).all()
         assert (tmp_path / f"density_table_h{h}.csv").exists() and (tmp_path / f"pit_histogram_h{h}.csv").exists()
     assert R["n"][20] < 100 < R["n"][1]

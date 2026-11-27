@@ -40,8 +40,15 @@ def parse_args(argv=None):
     ap.add_argument("--seed", type=int, default=2027)
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--report", action="store_true", help="also print the plain-language report")
-    ap.add_argument("--out", default="results/evt")
+    ap.add_argument("--policy", choices=["none", "slope", "all"], default="none",
+                    help="MAS policy stance in M1's anchor, as in run_m1.py --policy")
+    ap.add_argument("--filter", choices=["none", "garch"], default="none",
+                    help="garch: divide each model's residuals by their GARCH(1,1)-t volatility first (conditional EVT)")
+    ap.add_argument("--out", default=None, help="output folder (default results/evt[_garch][_policy_<coding>])")
     a = ap.parse_args(argv)
+    if a.out is None:
+        a.out = ("results/evt" + ("_garch" if a.filter == "garch" else "")
+                 + ("" if a.policy == "none" else f"_policy_{a.policy}"))
     if a.fast:
         a.B, a.B_compare = 50, 100
     return a
@@ -51,11 +58,16 @@ def compute(a) -> dict:
     r = loaders.load_sora(start=a.start, end=a.end)
     fx_ok = (not a.no_fx) and loaders.FX_CSV.exists()
     z = loaders.make_z(loaders.load_usdsgd()) if fx_ok else None
-    df = loaders.build_dataset(r, loaders.load_sofr(), z, strict=(a.sofr_lag == "strict"))
+    policy = loaders.load_policy() if a.policy != "none" else None
+    df = loaders.build_dataset(r, loaders.load_sofr(), z, a.sofr_lag == "strict", policy,
+                               a.policy if policy is not None else "slope")
     with_z = "z" in df
     p = int(E.select_lags(df, a.pmax, 0, with_z)["bic"].idxmin()) if str(a.p).lower() == "bic" else int(a.p)
     u = evt.standardised_residuals(df, p, with_z)
-    R = {"df": df, "p": p, "with_z": with_z, "u": u}
+    R = {"df": df, "p": p, "with_z": with_z}
+    if a.filter == "garch":
+        u, R["garch"] = evt.garch_filter(u)
+    R["u"] = u
     R["table"] = evt.threshold_table(u, B=a.B, seed=a.seed, fit=a.fit)
     R["chosen"] = evt.choose_threshold(R["table"])
     R["mean_excess"] = pd.concat({(m, t): evt.mean_excess(sgn * s.to_numpy()) for m, s in u.items()
@@ -82,7 +94,11 @@ def headline(R: dict, a) -> pd.DataFrame:
     rows = [("data", "n_obs", len(df)), ("data", "start", str(df.index[0].date())), ("data", "end", str(df.index[-1].date())),
             ("data", "dr_lags", R["p"]), ("data", "fx_term", R["with_z"]), ("data", "gpd_fit", a.fit),
             ("data", "threshold_quantile_main", qc), ("data", "bootstrap_draws_ks", a.B),
-            ("data", "episode_window_days", a.window_days)]
+            ("data", "episode_window_days", a.window_days), ("data", "filter", a.filter), ("data", "policy_stance", a.policy)]
+    if "garch" in R:
+        for m, g in R["garch"].iterrows():
+            rows += [("garch", f"persistence_{m.lower()}", g["persistence"]), ("garch", f"nu_{m.lower()}", g["nu"]),
+                     ("garch", f"half_life_days_{m.lower()}", g["half_life_days"])]
     for tail in evt.TAILS:
         sel = t[(t["tail"] == tail) & np.isclose(t["q"], qc)].set_index("model")
         c = cmp_[cmp_["tail"] == tail].iloc[0]
@@ -149,6 +165,8 @@ def save(R: dict, a, out: Path) -> pd.DataFrame:
     R["episodes"].to_csv(out / "episodes.csv", index=False)
     R["without_window"].to_csv(out / "without_densest_window.csv", index=False)
     pd.DataFrame({m: s for m, s in R["u"].items()}).to_csv(out / "std_residuals.csv")
+    if "garch" in R:
+        R["garch"].to_csv(out / "garch_params.csv")
     provenance.write(out / "run_info.json", provenance.run_info(R["df"], vars(a), {"p_used": R["p"]}))
     return h
 

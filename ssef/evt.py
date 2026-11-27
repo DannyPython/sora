@@ -22,7 +22,8 @@ residuals do not favour it, Proposal 4.6)
 
 Both tails are covered: 'up' = rate rises (the S-REIT borrower's risk), 'down' = rate falls.
 Limits that stay: ~1,300 daily points with one rate cycle give 30-130 exceedances; the GPD theory assumes independent
-exceedances, and volatility clustering breaks that (declustering or a GARCH filter is the usual repair, see README).
+exceedances, and volatility clustering breaks that. garch_filter applies the usual repair (McNeil-Frey): each model's
+residuals divided by their GARCH(1,1)-t volatility before the tail is fitted (run_evt.py --filter garch).
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from . import garch as G
 from . import restricted_ecm as E
 from .backtest import gpd_fit_mle, gpd_fit_pwm, gpd_quantile
 from .nested import block_idx
@@ -47,6 +49,17 @@ def standardised_residuals(df: pd.DataFrame, p: int, with_z: bool = True) -> dic
     m1 = E.fit_ecm(df, p, 0, with_z)
     m0 = subset(m1.fit, E.nested_columns(m1.fit.names))
     return {"M0": m0.resid / np.sqrt(m0.s2), "M1": m1.fit.resid / np.sqrt(m1.fit.s2)}
+
+
+def garch_filter(u: dict) -> tuple[dict, pd.DataFrame]:
+    """({model: e_t / sigma_t rescaled to sd 1}, GARCH parameters per model): the conditional-EVT input. Each model's
+    residuals get their own GARCH(1,1)-t, fitted on the full sample."""
+    out, rows = {}, []
+    for m, s in u.items():
+        zf, fit = G.standardise(s.to_numpy())
+        out[m] = pd.Series(zf / zf.std(ddof=1), index=s.index, name=s.name)
+        rows.append({"model": m} | fit.as_dict())
+    return out, pd.DataFrame(rows).set_index("model")
 
 
 # ------------------------------------------------------------------ GPD fit and goodness of fit

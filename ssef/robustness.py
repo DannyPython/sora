@@ -10,7 +10,7 @@ import pandas as pd
 from . import cointegration as C
 from . import restricted_ecm
 from .loaders import build_dataset
-from .ols import exclusion_f, exclusion_wald_hac, subset
+from .ols import exclusion_f, exclusion_wald_hac, fit_ols, subset
 from .race import run_race
 
 
@@ -50,6 +50,50 @@ def start_date_sensitivity(r, sofr, z, starts, p: int = 2, q: int = 0, gh_lags: 
                          "slope_r_on_x": C.slope_stability(d, windows=())["full"], "a": m.a, "kappa": m.kappa,
                          "beta1_longrun": m.beta1} | ({"beta2_policy": m.beta2_policy} if policy is not None else {}))
     return pd.DataFrame(rows)
+
+
+def month_end_flags(index) -> tuple[np.ndarray, np.ndarray]:
+    """(last SORA date of each month, first SORA date after it) as 0/1 arrays. Calendar facts, known in advance.
+    A date is a month-end when the next date is in another month; the final date of the sample only when the next
+    business day is (the sample can stop mid-month)."""
+    d = pd.DatetimeIndex(index)
+    nxt = d[1:].append(pd.DatetimeIndex([d[-1] + pd.offsets.BDay(1)]))
+    last = (nxt.to_period("M") != d.to_period("M")).astype(float)
+    return last, np.r_[0.0, last[:-1]]
+
+
+def calendar_moves(df: pd.DataFrame) -> pd.DataFrame:
+    """Daily SORA moves by calendar position: are the big jumps month-, quarter- or year-end effects?"""
+    d = df["r"].diff().dropna() * 1e4
+    last, after = month_end_flags(d.index)
+    last, after = last.astype(bool), after.astype(bool)
+    q_end = last & d.index.month.isin([3, 6, 9, 12])
+    cats = {"month-end": last, "day after month-end": after, "quarter-end": q_end, "year-end": last & (d.index.month == 12),
+            "other days": ~(last | after)}
+    rows = [{"calendar_day": k, "n": int(m.sum()), "mean_dr_bp": float(d[m].mean()), "mean_abs_dr_bp": float(d[m].abs().mean()),
+             "share_abs_dr_over_20bp": float((d[m].abs() > 20).mean()), "n_abs_dr_over_40bp": int((d[m].abs() > 40).sum())}
+            for k, m in cats.items()]
+    return pd.DataFrame(rows)
+
+
+def calendar_effects(df: pd.DataFrame, p: int, q: int = 0, with_z: bool = True) -> pd.DataFrame:
+    """The ECM with and without month-end / day-after-month-end dummies (same sample): do the dummies change kappa,
+    beta1 or beta2? t-statistics are classical (the dummies are stationary, so they are fine)."""
+    y, X = restricted_ecm.design(df, p, q, with_z)
+    last, after = month_end_flags(X.index)
+    rows = []
+    for spec, XX in (("base", X), ("+calendar", X.assign(month_end=last, after_month_end=after))):
+        f = fit_ols(y, XX)
+        a = f.c("r_lag")
+        row = {"spec": spec, "kappa": float(-np.log(1 + a) * 252) if -1 < a < 0 else np.nan,
+               "beta1": -f.c("x_lag") / a, "s_eps_bp": float(np.sqrt(f.s2) * 1e4)}
+        if "m_lag" in XX:
+            row["beta2_policy_pp"] = -f.c("m_lag") / a * 100
+        if spec != "base":
+            row |= {"coef_month_end_bp": f.c("month_end") * 1e4, "t_month_end": f.tstat("month_end"),
+                    "coef_after_month_end_bp": f.c("after_month_end") * 1e4, "t_after_month_end": f.tstat("after_month_end")}
+        rows.append(row)
+    return pd.DataFrame(rows).set_index("spec")
 
 
 def race_window_grid(df, windows=(250, 500, 750), horizons=(1, 20, 60), with_z: bool = True, p: int = 2,

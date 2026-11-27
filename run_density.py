@@ -34,21 +34,29 @@ def parse_args(argv=None):
     ap.add_argument("--window", type=int, default=500, help="rolling training window, as in the race")
     ap.add_argument("--horizons", type=int, nargs="+", default=[1])
     ap.add_argument("--alpha", type=float, default=0.05)
+    ap.add_argument("--policy", choices=["none", "slope", "all"], default="none",
+                    help="MAS policy stance in M1's anchor, as in run_m1.py --policy")
+    ap.add_argument("--no-conditional", action="store_true", help="skip the GARCH(1,1)-t predictive cdf (1-day only)")
     ap.add_argument("--report", action="store_true", help="also print the plain-language report")
-    ap.add_argument("--out", default="results/density")
-    return ap.parse_args(argv)
+    ap.add_argument("--out", default=None, help="output folder (default results/density[_policy_<coding>])")
+    a = ap.parse_args(argv)
+    if a.out is None:
+        a.out = "results/density" + ("" if a.policy == "none" else f"_policy_{a.policy}")
+    return a
 
 
 def compute(a) -> dict:
     r = loaders.load_sora(start=a.start, end=a.end)
     fx_ok = (not a.no_fx) and loaders.FX_CSV.exists()
     z = loaders.make_z(loaders.load_usdsgd()) if fx_ok else None
-    df = loaders.build_dataset(r, loaders.load_sofr(), z, strict=(a.sofr_lag == "strict"))
+    policy = loaders.load_policy() if a.policy != "none" else None
+    df = loaders.build_dataset(r, loaders.load_sofr(), z, a.sofr_lag == "strict", policy,
+                               a.policy if policy is not None else "slope")
     with_z = "z" in df
     p = int(E.select_lags(df, a.pmax, a.q, with_z)["bic"].idxmin()) if str(a.p).lower() == "bic" else int(a.p)
     R = {"df": df, "p": p, "with_z": with_z, "tables": {}, "hist": {}, "n": {}, "dates": {}}
     for h in a.horizons:
-        pits, info = density.compute_pit(df, h, a.window, with_z, p, a.q)
+        pits, info = density.compute_pit(df, h, a.window, with_z, p, a.q, conditional=not a.no_conditional)
         R["tables"][h] = density.density_table(pits, alpha=a.alpha)
         R["hist"][h] = density.pit_histogram(pits)
         R["n"][h] = info["N"]
@@ -71,8 +79,13 @@ def headline(R: dict, a) -> pd.DataFrame:
                                        ("share_lower5_pct", "lower_5%", 100), ("share_upper5_pct", "upper_5%", 100),
                                        ("share_lower1_pct", "lower_1%", 100), ("share_upper1_pct", "upper_1%", 100))),
                            ("empirical", (("ks_p", "KS_p", 1), ("berkowitz_p", "Berkowitz_p", 1), ("mean_z", "mean_z", 1),
-                                          ("sd_z", "sd_z", 1)))):
+                                          ("sd_z", "sd_z", 1))),
+                           ("garch", (("ks_p", "KS_p", 1), ("berkowitz_p", "Berkowitz_p", 1), ("mean_z", "mean_z", 1),
+                                      ("sd_z", "sd_z", 1), ("ljungbox_z2_p", "LjungBox_z2_p", 1),
+                                      ("share_lower1_pct", "lower_1%", 100), ("share_upper1_pct", "upper_1%", 100)))):
             g = t[t["predictive"] == kind].set_index("model")
+            if g.empty:
+                continue
             for name, col, scale in cols:
                 for m in g.index:
                     rows.append((f"density_h{h}_{kind}", f"{name}_{m}", float(g.loc[m, col]) * scale))

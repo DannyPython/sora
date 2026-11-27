@@ -148,6 +148,8 @@ def compute(a) -> dict:
                                                          stance_kind=a.policy if policy is not None else "slope",
                                                          strict=strict)
     R["race_windows"] = robustness.race_window_grid(df, (250, 500, 750), tuple(a.horizons), with_z, p, a.q)
+    R["calendar_moves"] = robustness.calendar_moves(df)
+    R["calendar"] = robustness.calendar_effects(df, p, a.q, with_z)
     return R
 
 
@@ -193,6 +195,15 @@ def headline(R: dict, a) -> pd.DataFrame:
                  ("race", f"rmse_bp_m1_h{h}", S.loc[h, "rmse_m1_bp"]),
                  ("race", f"cw_boot_p_m1_vs_m0_h{h}", S.loc[h, "p_boot M1 vs M0"])]
     rows.append(("race", "rw_best_at_every_horizon", R["rw_best_all"]))
+    cal, cm = R["calendar"], R["calendar_moves"].set_index("calendar_day")
+    rows += [("calendar", "mean_abs_dr_bp_month_end", cm.loc["month-end", "mean_abs_dr_bp"]),
+             ("calendar", "mean_abs_dr_bp_other_days", cm.loc["other days", "mean_abs_dr_bp"]),
+             ("calendar", "big_moves_40bp_at_or_after_month_end",
+              int(cm.loc["month-end", "n_abs_dr_over_40bp"] + cm.loc["day after month-end", "n_abs_dr_over_40bp"])),
+             ("calendar", "big_moves_40bp_total", int(cm[["n_abs_dr_over_40bp"]].drop(["quarter-end", "year-end"]).sum().iloc[0])),
+             ("calendar", "t_after_month_end", cal.loc["+calendar", "t_after_month_end"]),
+             ("calendar", "beta1_change_with_dummies", cal.loc["+calendar", "beta1"] - cal.loc["base", "beta1"]),
+             ("calendar", "s_eps_bp_change_with_dummies", cal.loc["+calendar", "s_eps_bp"] - cal.loc["base", "s_eps_bp"])]
     pol = R.get("policy")
     if pol is not None:
         used = pol[pol.index <= df.index[-1]]
@@ -253,6 +264,8 @@ def save(R: dict, a, out: Path) -> pd.DataFrame:
     R["grid"].to_csv(out / "robust_spec_grid.csv", index=False)
     R["start_dates"].to_csv(out / "robust_start_dates.csv", index=False)
     R["race_windows"].to_csv(out / "robust_race_windows.csv", index=False)
+    R["calendar_moves"].to_csv(out / "robust_calendar_moves.csv", index=False)
+    R["calendar"].to_csv(out / "robust_calendar_dummies.csv")
     extra = {"p_used": R["p"], "break_date": str(R["break_date"].date()), "with_z": R["with_z"]}
     if R.get("policy") is not None:
         R["policy_test"].to_csv(out / "policy_test.csv")

@@ -420,6 +420,9 @@ def format_backtest_report(R: dict, a) -> str:
     L.append("VaR  : quantile of the SORA level h days ahead. 'up' = rate rises (borrower / S-REIT risk), 'down' = rate falls.")
     L.append(f"       normal = Gaussian (the Vasicek assumption); hs = window residual quantile; evt = GPD tail above the "
              f"top {a.tail_frac:.0%} ({a.gpd.upper()} fit).")
+    if "method_tick" in R:
+        L.append("       garch / cevt (1 day only) = the same with a GARCH(1,1)-t volatility: t quantile / GPD tail of the "
+                 "GARCH-filtered residuals (McNeil-Frey).")
     L.append("Tests: Kupiec (right number of breaches), Christoffersen independence (no clustering) and conditional coverage.")
 
     for h in sorted(cov["h"].unique()):

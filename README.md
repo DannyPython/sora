@@ -13,6 +13,8 @@ python run_m1.py --policy slope   # M1 with the MAS policy stance in the anchor 
 python run_backtest.py        # VaR backtest RW vs M0 vs M1            -> results/backtest/ (about 10 s; --report for the text)
 python run_density.py         # predictive-density validation RW vs M0 vs M1 -> results/density/ (a few seconds)
 python run_evt.py             # EVT tail validation of the M0 / M1 residuals  -> results/evt/ (about 1 min; --fast for 15 s)
+python run_evt.py --filter garch  # the same on GARCH(1,1)-t filtered residuals (conditional EVT) -> results/evt_garch/
+# run_backtest.py / run_density.py / run_evt.py also take --policy slope (M1 with the MAS stance)
 python run_validation.py      # size and power of the tests on simulated data -> results/validation/ (prints its own time estimate; --fast ~10 s)
 python check_data.py          # health check of the three data files (exit code 1 on any FAIL)
 python -m pytest              # all tests
@@ -37,15 +39,16 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
 | `ssef/backtest.py` | VaR backtest (Proposal 4.7): 95/99% VaR of the SORA level from RW/M0/M1 (normal, historical, EVT-GPD tails), Kupiec, Christoffersen, tick-loss head-to-head (Giacomini-White), power |
 | `ssef/density.py` | Predictive-density validation (Proposal 4.7): PIT of the VaR backtest's predictive distributions, KS, Berkowitz, bias / width / serial dependence / clustering, tail shares |
 | `ssef/evt.py` | EVT validation (Proposal 4.6): mean-excess plot, GPD fit by threshold with bootstrap KS, threshold rule, M0 vs M1 tail difference, episode concentration |
+| `ssef/garch.py` | GARCH(1,1) with Student-t errors for the residuals: fit, filter, one-day volatility forecast, simulator (used by the conditional VaR, PIT and EVT) |
 | `ssef/fast_boot.py` | The bootstrap tests of `nested.py` with the same numbers (tested) about 5-7x faster: the B pseudo-samples are generated together |
 | `ssef/validate_tests.py` | Validation of the validation: size and power of the classical / HAC / bootstrap F tests, Engle-Granger, the ECM bootstrap gate and CUSUM on simulated data with known truth (spurious, M0, M0 + level shift, M1 with chosen beta1 and speed) |
-| `ssef/noise.py`, `ssef/simulate.py`, `ssef/robustness.py` | M1 noise checks, scenarios, sensitivity |
+| `ssef/noise.py`, `ssef/simulate.py`, `ssef/robustness.py` | M1 noise checks, scenarios, sensitivity (lags, start date, window, month-end calendar effects) |
 | `ssef/provenance.py` | Run provenance: data hashes, versions, seeds, git commit -> `run_info.json` |
 | `ssef/validate.py`, `check_data.py` | Data validation |
 | `run_m0.py`, `run_m1.py`, `run_backtest.py`, `run_density.py`, `run_evt.py`, `run_validation.py` | Reproducible drivers (`run_validation.py` is opt-in, slow) |
 | `updaters/`, `update_all.py` | Data refresh from MAS and the NY Fed (see `data/README.md`) |
 | `data/` | The three daily series, the MAS policy statements, and their data dictionary (`data/README.md`) |
-| `tests/` | `test_m0.py`, `test_m1.py`, `test_policy.py`, `test_backtest.py`, `test_density.py`, `test_evt.py`, `test_fast_boot.py`, `test_validate_tests.py`, `test_run_validation.py`, `test_data.py` |
+| `tests/` | `test_m0.py`, `test_m1.py`, `test_policy.py`, `test_garch.py`, `test_backtest.py`, `test_density.py`, `test_evt.py`, `test_fast_boot.py`, `test_validate_tests.py`, `test_run_validation.py`, `test_data.py` |
 | `README_M1.md` | M1 notes and open decisions |
 
 ## Conventions
@@ -81,7 +84,11 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
 * Horizons > 1 day use non-overlapping origins (overlapping hits break the Kupiec/Christoffersen distributions), so h = 20
   has only ~37 points: the power table shows how little such a test can detect.
 * Head-to-head uses the quantile (tick) loss with a Giacomini-White test, valid for nested models under a rolling window.
-* Not done yet: GARCH-filtered (conditional) EVT; the breach clustering in the `down` tail is the evidence that it is needed.
+* Two conditional methods at h = 1 (`ssef/garch.py`; `--no-conditional` skips them): `garch` = t quantile scaled by the
+  GARCH(1,1)-t volatility forecast of the window's residuals; `cevt` = GPD tail of the GARCH-filtered residuals
+  (McNeil-Frey conditional EVT). The GARCH is re-estimated every 20 origins (`--refit`), filtered daily, window data only.
+  `backtest_conditional_vs_unconditional.csv` tests whether they beat `normal` / `evt` on tick loss for the same model.
+* Not used at h > 1: the window then holds overlapping h-day residuals, for which a daily GARCH is not the right model.
 
 ## Density validation (`run_density.py`)
 
@@ -91,7 +98,8 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
   `z = Phi^-1(PIT)` is iid N(0,1): `mean_z < 0` forecasts run above outcomes; `sd_z < 1` distribution too wide (risk overstated).
 * Tests: KS (uniform), Berkowitz LR (mean 0, sd 1, no AR(1)), Ljung-Box on z and z^2, tail shares against 5% / 1%.
 * Horizons > 1 use non-overlapping origins; h = 20 leaves ~37 points, too few for the tests to say much.
-* The predictive scale is a constant (window residual sd), so volatility clustering is rejected by construction.
+* `normal` / `empirical` use a constant scale (window residual sd), so volatility clustering is rejected by construction;
+  `garch` (h = 1) is the conditional predictive cdf of the VaR backtest's `garch` method and fixes that part.
 
 ## EVT validation (`run_evt.py`)
 
@@ -101,4 +109,13 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
 * M0 vs M1: difference in the GPD shape and in the 99% quantile with a paired block-bootstrap interval.
 * Episode check: exceedance clusters, share in the densest 120 days, and the fit without that window. A large change in xi
   means the tail rests on one episode (the 2022-2023 tightening).
-* Not done yet: declustering and GARCH-filtered (conditional) EVT.
+* `--filter garch`: each model's residuals are divided by their own GARCH(1,1)-t volatility first (conditional EVT,
+  McNeil-Frey). It answers whether the heavy tail is heavy-tailed shocks or volatility clustering (the 2022 episode).
+* Not done: declustering (the GARCH filter is the alternative repair for dependent exceedances).
+
+## Calendar effects (`run_m1.py`, `robust_calendar_*.csv`)
+
+* Are SORA's big daily moves month-, quarter- or year-end liquidity effects? `calendar_moves` tabulates the moves by
+  calendar position; `calendar_effects` refits the ECM with month-end / day-after-month-end dummies on the same sample.
+* Reported as a robustness check, not part of M1: the dummies change kappa / beta1 / beta2 by almost nothing and the daily
+  noise by < 0.1 bp, and most moves above 40 bp are not at month-ends (they cluster in late 2022, which the GARCH handles).
