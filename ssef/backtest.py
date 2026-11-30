@@ -192,12 +192,14 @@ def conditional_parts(pred: Predictive, refit: int = REFIT) -> dict:
     for j in range(n):
         e = pred.e[j]
         if fit is None or j % refit == 0:
+            failed = False
             try:
                 fit = G.fit_garch_t(e, start=fit)
             except (RuntimeError, ValueError):
                 if fit is None:
                     raise
-            rows.append({"j": j} | fit.as_dict())
+                failed = True                       # keep the previous estimate, but say so
+            rows.append({"j": j, "refit_failed": failed} | fit.as_dict())
         sig, sig_next[j] = fit.filter(e)
         Z[j] = e / sig
         nu[j] = fit.nu
@@ -336,9 +338,10 @@ def coverage_table(fc: pd.DataFrame, alpha: float = 0.05) -> pd.DataFrame:
     for key, g in fc.sort_values("date").groupby(["h", "model", "method", "tail", "level"], sort=False):
         p = 1.0 - key[4]
         k, c = kupiec(g["hit"], p), christoffersen(g["hit"], p)
+        clustered = bool(np.isfinite(c["p_ind"]) and c["p_ind"] < alpha)
         if k["p_pof"] < alpha:
-            verdict = "fail: breach rate"
-        elif np.isfinite(c["p_ind"]) and c["p_ind"] < alpha:
+            verdict = "fail: breach rate + clustering" if clustered else "fail: breach rate"
+        elif clustered:
             verdict = "fail: clustering"
         else:
             verdict = "not rejected"

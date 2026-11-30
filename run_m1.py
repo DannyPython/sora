@@ -120,6 +120,9 @@ def compute(a) -> dict:
             pt[lab] = {"coef_m_lag": model.fit.c("m_lag"), "beta2_policy_pp": model.beta2_policy * 100,
                        "F": t_["F"], "p_boot": t_["p_boot_F"]}
         R["policy_test"] = pd.DataFrame(pt).T.rename_axis("spec")
+        R["policy_placebo"] = robustness.stance_placebo(df, p, a.q, with_z, n_sim=99 if a.fast else 500, seed=seed)
+        R["policy_rivals"] = robustness.stance_rivals(df, p, a.q, with_z)
+        R["policy_loo"] = robustness.stance_leave_one_out(df, p, a.q, with_z)
 
     # ------------------------------------------------------------------ race
     R["race"] = race.run_race(df, tuple(a.horizons), a.window, with_z, B=a.race_B, null="unit_root", p=p, q=a.q, seed=seed)
@@ -150,6 +153,7 @@ def compute(a) -> dict:
     R["race_windows"] = robustness.race_window_grid(df, (250, 500, 750), tuple(a.horizons), with_z, p, a.q)
     R["calendar_moves"] = robustness.calendar_moves(df)
     R["calendar"] = robustness.calendar_effects(df, p, a.q, with_z)
+    R["calendar_race"] = robustness.calendar_race(df, p, a.q, with_z, a.window)
     return R
 
 
@@ -201,7 +205,11 @@ def headline(R: dict, a) -> pd.DataFrame:
              ("calendar", "big_moves_40bp_at_or_after_month_end",
               int(cm.loc["month-end", "n_abs_dr_over_40bp"] + cm.loc["day after month-end", "n_abs_dr_over_40bp"])),
              ("calendar", "big_moves_40bp_total", int(cm[["n_abs_dr_over_40bp"]].drop(["quarter-end", "year-end"]).sum().iloc[0])),
-             ("calendar", "t_after_month_end", cal.loc["+calendar", "t_after_month_end"]),
+             ("calendar", "t_hac_after_month_end", cal.loc["+calendar", "t_after_month_end"]),
+             ("calendar", "oos_rmse_change_bp_m0", R["calendar_race"].loc["m0", "rmse_calendar_bp"]
+              - R["calendar_race"].loc["m0", "rmse_base_bp"]),
+             ("calendar", "oos_rmse_change_bp_m1", R["calendar_race"].loc["m1", "rmse_calendar_bp"]
+              - R["calendar_race"].loc["m1", "rmse_base_bp"]),
              ("calendar", "beta1_change_with_dummies", cal.loc["+calendar", "beta1"] - cal.loc["base", "beta1"]),
              ("calendar", "s_eps_bp_change_with_dummies", cal.loc["+calendar", "s_eps_bp"] - cal.loc["base", "s_eps_bp"])]
     pol = R.get("policy")
@@ -219,7 +227,16 @@ def headline(R: dict, a) -> pd.DataFrame:
             ("policy", "beta2_pp_per_action_break", _est(R["st_br"], "beta2_policy", 100)),
             ("policy", "policy_boot_p_no_break", pt.loc["no_break", "p_boot"]),
             ("policy", "policy_boot_p_break", pt.loc["break", "p_boot"]),
+            ("policy", "no_break_gate_rule", "ECM bootstrap only (Engle-Granger has no stance term)"),
         ]
+        rows += [("policy", f"placebo_p_{k}", v) for k, v in R["policy_placebo"]["p"].items()]
+        rv = R["policy_rivals"]["F"]
+        steps_ = rv[[k for k in rv.index if k.startswith("one step")]]
+        rows += [("policy", "F_stance", rv["MAS stance"]), ("policy", "F_linear_trend", rv["linear trend"]),
+                 ("policy", "F_best_single_step", steps_.max()),
+                 ("policy", "best_single_step", steps_.idxmax().replace("one step ", "")),
+                 ("policy", "beta1_min_leave_one_move_out", R["policy_loo"]["beta1"].min()),
+                 ("policy", "beta1_max_leave_one_move_out", R["policy_loo"]["beta1"].max())]
     return pd.DataFrame(rows, columns=["section", "metric", "value"])
 
 
@@ -266,11 +283,15 @@ def save(R: dict, a, out: Path) -> pd.DataFrame:
     R["race_windows"].to_csv(out / "robust_race_windows.csv", index=False)
     R["calendar_moves"].to_csv(out / "robust_calendar_moves.csv", index=False)
     R["calendar"].to_csv(out / "robust_calendar_dummies.csv")
+    R["calendar_race"].to_csv(out / "robust_calendar_race.csv")
     extra = {"p_used": R["p"], "break_date": str(R["break_date"].date()), "with_z": R["with_z"]}
     if R.get("policy") is not None:
         R["policy_test"].to_csv(out / "policy_test.csv")
+        R["policy_placebo"].to_csv(out / "policy_placebo.csv")
+        R["policy_rivals"].to_csv(out / "policy_rivals.csv")
+        R["policy_loo"].to_csv(out / "policy_leave_one_out.csv")
         R["df"]["m"].rename("stance").to_csv(out / "policy_stance_daily.csv")
-        extra |= {"policy_coding": a.policy, "policy_sha256": provenance._sha(loaders.POLICY_CSV)}
+        extra |= {"policy_coding": a.policy}
     provenance.write(out / "run_info.json", provenance.run_info(R["df"], vars(a), extra))
     return h
 

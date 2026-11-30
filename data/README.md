@@ -27,10 +27,11 @@ Three daily series and one event file, all in `data/`, all CSV with `dd/mm/yyyy`
 
 * One row per Monetary Policy Statement (scheduled or off-cycle). `Slope` = change in the rate of appreciation of the S$NEER
   band, `Centre` = re-centring of its mid-point (+1 up), `Width` = change in its width. Only used by `run_m1.py --policy`.
-* **Hand-entered and not yet verified** (`Verified = no` on every row). Check each row against the MAS statement and set
-  `Verified` to `yes`. Statements after 14 Oct 2025 still need adding (MAS has published quarterly since Jan 2024); a missing
-  *unchanged* statement does not change the stance, a missing move does.
-* Timing: MAS publishes at 8am Singapore time. `make_stance` counts a statement from the next day by default (`strict`).
+* Hand-entered. `Verified = yes`: checked against MAS's list of past decisions
+  (mas.gov.sg/monetary-policy/past-monetary-policy-decisions, 30 Nov 2026); the statements of Oct 2025 - Oct 2026 were also
+  opened one by one. Add each new statement (quarterly since Jan 2024): a missing *unchanged* one does not change the
+  stance, a missing move does. MAS gives no sizes; 27 Jul 2026 was smaller than 14 Apr 2026 but is coded +1 like the others.
+* Timing: `make_stance` counts a statement from the next day by default (`strict`).
 
 ## Known caveats
 

@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from ssef import fast_boot, loaders, nested, race, simulate
+from ssef import fast_boot, loaders, nested, provenance, race, robustness, simulate
 from ssef import restricted_ecm as ecm
 from ssef.ols import fit_ols, subset
 
@@ -192,6 +192,33 @@ def test_run_race_uses_the_stance_from_the_data():
     without = race.run_race(df.drop(columns="m"), (1, 10), window=200, B=0, p=1)["summary"]
     assert with_m["rmse_m0_bp"].to_numpy() == pytest.approx(without["rmse_m0_bp"].to_numpy())   # M0 untouched
     assert not np.allclose(with_m["rmse_m1_bp"], without["rmse_m1_bp"])
+
+
+# ------------------------------------------------------------------ placebo checks
+def test_placebo_tells_a_real_stance_from_an_irrelevant_one():
+    real = sim_policy_system(1200, b2=0.006, seed=21, changes={150: 1, 400: -1, 600: 1, 800: 1, 1000: -1})
+    pl = robustness.stance_placebo(real, 1, n_sim=60, seed=1)
+    assert list(pl.index) == ["same_signs", "shuffled", "sign_patterns"] and pl["p"].between(0, 1).all()
+    assert (pl["p"] < 0.10).all()
+    assert pl.loc["sign_patterns", "n"] == 2 ** 5 and pl.loc["sign_patterns", "p"] >= 1 / 32      # the real one counts itself
+    none = sim_policy_system(1200, b2=0.0, seed=22, changes={150: 1, 400: -1, 600: 1, 800: 1, 1000: -1})
+    assert robustness.stance_placebo(none, 1, n_sim=60, seed=1).loc["same_signs", "p"] > 0.10
+
+
+def test_rivals_and_leave_one_out_use_the_real_moves():
+    df = sim_policy_system(1200, b2=0.006, seed=23, changes={150: 1, 400: -1, 600: 1, 1000: -1})
+    rv = robustness.stance_rivals(df, 1)
+    assert rv["F"].idxmax() == "MAS stance" and {"linear trend"} <= set(rv.index) and len(rv) == 6
+    loo = robustness.stance_leave_one_out(df, 1)
+    assert len(loo) == 5 and loo.loc["none", "F"] == pytest.approx(rv.loc["MAS stance", "F"])
+    assert (loo["F"].iloc[1:] < loo["F"].iloc[0]).all()
+
+
+def test_provenance_records_the_policy_file_only_when_it_is_used():
+    df = sim_policy_system(200, seed=24)
+    used = provenance.run_info(df, {})["data_sha256"]
+    assert (loaders.POLICY_CSV.name in used) == HAVE_POLICY
+    assert loaders.POLICY_CSV.name not in provenance.run_info(df.drop(columns="m"), {})["data_sha256"]
 
 
 # ------------------------------------------------------------------ simulator

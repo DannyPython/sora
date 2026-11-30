@@ -157,7 +157,7 @@ def headline(R: dict, a) -> pd.DataFrame:
         for m, gg in g.groupby("model", sort=False):
             rows += [("garch_h1", f"persistence_median_{m}", float(gg["persistence"].median())),
                      ("garch_h1", f"nu_median_{m}", float(gg["nu"].median())),
-                     ("garch_h1", f"share_converged_{m}", float(gg["converged"].mean()))]
+                     ("garch_h1", f"share_converged_{m}", float((gg["converged"] & ~gg["refit_failed"]).mean()))]
     kp, cp = R["power_kupiec"], R["power_christoffersen"]
     for h in a.horizons:
         for L in sorted(a.levels, reverse=True):

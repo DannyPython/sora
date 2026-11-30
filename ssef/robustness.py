@@ -2,6 +2,7 @@
 five years, so start date, window, lag length and break handling must all be varied)."""
 from __future__ import annotations
 
+import itertools
 import warnings
 
 import numpy as np
@@ -52,6 +53,81 @@ def start_date_sensitivity(r, sofr, z, starts, p: int = 2, q: int = 0, gh_lags: 
     return pd.DataFrame(rows)
 
 
+# ------------------------------------------------------------------ is the MAS stance more than "some step function"?
+def _stance_fit(df, m, p, q, with_z, break_date=None) -> tuple[float, float, float]:
+    """(F of the stance column, beta1, long-run beta2 per unit in pp) with the stance replaced by m."""
+    f = restricted_ecm.fit_ecm(df.assign(m=m), p, q, with_z, break_date=break_date)
+    F = exclusion_f(f.fit, subset(f.fit, ["m_lag"]))["F"]
+    return F, f.beta1, f.beta2_policy * 100
+
+
+def _steps(n: int, pos, signs) -> np.ndarray:
+    m = np.zeros(n)
+    for i, v in zip(pos, signs):
+        m[i:] += v
+    return m
+
+
+def stance_placebo(df: pd.DataFrame, p: int, q: int = 0, with_z: bool = True, n_sim: int = 500, seed: int = 2027) -> pd.DataFrame:
+    """How special are the MAS moves? The F of the stance (given SOFR) against the F of made-up step series:
+      same_signs     the same moves in the same order, at random dates
+      shuffled       the same moves in random order, at random dates
+      sign_patterns  the real move dates, every +/- pattern (exact enumeration)
+    'p' = share of made-up series that fit at least as well as the real one. nested.policy_test holds the stance fixed
+    and asks whether r is unrelated to it; it does NOT ask whether any other step series would do as well, and on a
+    drifting SORA - SOFR gap most step series get a small bootstrap p. Read the two together."""
+    m0 = restricted_ecm.stance_array(df)
+    if m0 is None:
+        raise ValueError("stance_placebo needs a policy stance column 'm' that changes in the sample")
+    n = len(df)
+    pos0 = np.flatnonzero(np.diff(m0) != 0) + 1
+    signs = np.diff(m0)[pos0 - 1]
+    F0 = _stance_fit(df, m0, p, q, with_z)[0]
+    rng = np.random.default_rng(seed)
+    pats = [np.abs(signs) * np.array(s) for s in itertools.product((-1.0, 1.0), repeat=len(signs))]
+    rows = []
+    for name in ("same_signs", "shuffled", "sign_patterns"):
+        F = []
+        for k in range(len(pats) if name == "sign_patterns" else n_sim):
+            if name == "sign_patterns":
+                pos, sg = pos0, pats[k]
+            else:
+                pos = np.sort(rng.choice(np.arange(20, n - 20), len(signs), replace=False))
+                sg = signs if name == "same_signs" else rng.permutation(signs)
+            F.append(_stance_fit(df, _steps(n, pos, sg), p, q, with_z)[0])
+        F = np.array(F)
+        hit = int(np.sum(F >= F0 - 1e-9))
+        # sign_patterns enumerates every pattern, the real one (and its mirror image) included; the others are sampled
+        pv = hit / len(F) if name == "sign_patterns" else (1 + hit) / (len(F) + 1)
+        rows.append({"placebo": name, "n": len(F), "F_real": F0, "F_median": float(np.median(F)),
+                     "F_q95": float(np.quantile(F, 0.95)), "p": float(pv)})
+    return pd.DataFrame(rows).set_index("placebo")
+
+
+def stance_rivals(df: pd.DataFrame, p: int, q: int = 0, with_z: bool = True) -> pd.DataFrame:
+    """The stance against one-parameter rivals in the same place in the ECM: a linear trend, and one single step at each
+    move date. Same number of coefficients, so the F values compare directly."""
+    m0 = restricted_ecm.stance_array(df)
+    n = len(df)
+    pos0 = np.flatnonzero(np.diff(m0) != 0) + 1
+    cands = {"MAS stance": m0, "linear trend": np.arange(n) / 252.0}
+    cands |= {f"one step {df.index[i]:%Y-%m-%d}": _steps(n, [i], [1.0]) for i in pos0 if 20 <= i <= n - 20}
+    return pd.DataFrame({k: dict(zip(("F", "beta1", "beta2_pp"), _stance_fit(df, v, p, q, with_z)))
+                         for k, v in cands.items()}).T.rename_axis("anchor_term")
+
+
+def stance_leave_one_out(df: pd.DataFrame, p: int, q: int = 0, with_z: bool = True) -> pd.DataFrame:
+    """Drop one MAS move at a time: does beta1 / beta2 rest on a single move?"""
+    m0 = restricted_ecm.stance_array(df)
+    pos0 = np.flatnonzero(np.diff(m0) != 0) + 1
+    signs = np.diff(m0)[pos0 - 1]
+    rows = {"none": _stance_fit(df, m0, p, q, with_z)}
+    for j, i in enumerate(pos0):
+        keep = np.arange(len(pos0)) != j
+        rows[f"{df.index[i]:%Y-%m-%d} ({signs[j]:+.0f})"] = _stance_fit(df, _steps(len(df), pos0[keep], signs[keep]), p, q, with_z)
+    return pd.DataFrame({k: dict(zip(("F", "beta1", "beta2_pp"), v)) for k, v in rows.items()}).T.rename_axis("dropped_move")
+
+
 def month_end_flags(index) -> tuple[np.ndarray, np.ndarray]:
     """(last SORA date of each month, first SORA date after it) as 0/1 arrays. Calendar facts, known in advance.
     A date is a month-end when the next date is in another month; the final date of the sample only when the next
@@ -78,7 +154,7 @@ def calendar_moves(df: pd.DataFrame) -> pd.DataFrame:
 
 def calendar_effects(df: pd.DataFrame, p: int, q: int = 0, with_z: bool = True) -> pd.DataFrame:
     """The ECM with and without month-end / day-after-month-end dummies (same sample): do the dummies change kappa,
-    beta1 or beta2? t-statistics are classical (the dummies are stationary, so they are fine)."""
+    beta1 or beta2? t-statistics are HAC: the daily noise is strongly heteroskedastic (ARCH)."""
     y, X = restricted_ecm.design(df, p, q, with_z)
     last, after = month_end_flags(X.index)
     rows = []
@@ -90,10 +166,33 @@ def calendar_effects(df: pd.DataFrame, p: int, q: int = 0, with_z: bool = True) 
         if "m_lag" in XX:
             row["beta2_policy_pp"] = -f.c("m_lag") / a * 100
         if spec != "base":
-            row |= {"coef_month_end_bp": f.c("month_end") * 1e4, "t_month_end": f.tstat("month_end"),
-                    "coef_after_month_end_bp": f.c("after_month_end") * 1e4, "t_after_month_end": f.tstat("after_month_end")}
+            t = dict(zip(f.names, f.coef / f.hac_se()))
+            row |= {"coef_month_end_bp": f.c("month_end") * 1e4, "t_month_end": t["month_end"],
+                    "coef_after_month_end_bp": f.c("after_month_end") * 1e4, "t_after_month_end": t["after_month_end"]}
         rows.append(row)
     return pd.DataFrame(rows).set_index("spec")
+
+
+def calendar_race(df: pd.DataFrame, p: int, q: int = 0, with_z: bool = True, window: int = 500) -> pd.DataFrame:
+    """One-day rolling forecasts of M0 and M1 with and without the target day's month-end dummies (known in advance):
+    the in-sample month-end effect only matters if it forecasts. RMSE in bp and the Clark-West t of adding the dummies."""
+    from .race import _rolling, clark_west
+    with_z = with_z and "z" in df
+    R = df["r"].to_numpy() * 100
+    X, names, s = restricted_ecm.origin_design(R, df["x"].to_numpy() * 100, df["z"].to_numpy() * 100 if with_z else None,
+                                               p, q, with_z)
+    last, after = month_end_flags(df.index)
+    D = np.column_stack([np.r_[last[1:], 0.0], np.r_[after[1:], 0.0]])[s:]
+    m0 = [i for i, nm in enumerate(names) if nm not in restricted_ecm.nested_columns(names)]
+    rows, Rs = {}, R[s:]
+    for nm, X_ in (("m0", X[:, m0]), ("m1", X)):
+        T, f0 = _rolling(Rs, X_, 1, window)
+        f1 = _rolling(Rs, np.column_stack([X_, D]), 1, window)[1]
+        act = Rs[T + 1]
+        rows[nm] = {"rmse_base_bp": float(np.sqrt(np.mean((act - f0) ** 2)) * 100),
+                    "rmse_calendar_bp": float(np.sqrt(np.mean((act - f1) ** 2)) * 100),
+                    "cw_t": clark_west(act, f0, f1, 1)}
+    return pd.DataFrame(rows).T.rename_axis("model")
 
 
 def race_window_grid(df, windows=(250, 500, 750), horizons=(1, 20, 60), with_z: bool = True, p: int = 2,

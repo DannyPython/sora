@@ -317,8 +317,17 @@ def format_m1_report(R: dict, a) -> str:
         for lab, key in (("no break", "no_break"), (f"level shift {break_date:%b %Y}", "break")):
             r_ = pt.loc[key]
             L.append(f"{lab:<26}{r_['beta2_policy_pp']:<20.2f}{r_['F']:<8.2f}{pv(r_['p_boot'])}")
-        L.append("Reading: if the stance is significant WITHOUT the break and the break adds little once the stance is in,")
-        L.append("the 2025 regime change is MAS policy (pre-specified from MAS statements), not a data-chosen date.")
+        L.append("This p-value asks whether SORA is unrelated to THIS step series. It does not ask whether other step series fit as well:")
+        L.append(f"{'made-up series':<18}{'n':<7}{'real F':<9}{'median F':<10}{'95% F':<9}{'share fitting as well as MAS'}")
+        for nm, r_ in R["policy_placebo"].iterrows():
+            L.append(f"{nm:<18}{int(r_['n']):<7}{r_['F_real']:<9.1f}{r_['F_median']:<10.1f}{r_['F_q95']:<9.1f}{r_['p']:.3f}")
+        L.append("Rivals with one coefficient in the same place (higher F = better fit):")
+        for nm, r_ in R["policy_rivals"].sort_values("F", ascending=False).iterrows():
+            L.append(f"  {nm:<24}F {r_['F']:<8.1f}beta1 {r_['beta1']:.2f}")
+        lo = R["policy_loo"]["beta1"]
+        L.append(f"Dropping one MAS move at a time, beta1 ranges from {lo.min():.2f} to {lo.max():.2f}.")
+        L.append("Reading: the stance is evidence about MAS policy only if made-up series rarely fit as well AND it beats a trend and")
+        L.append("a single step. The move dates were also looked at after the 2025 break was seen, so they are not pre-registered.")
         if n_unv:
             L.append(f"! {n_unv} policy statement(s) in the sample are not verified yet (column Verified in the CSV).")
 
@@ -394,14 +403,17 @@ def format_m1_report(R: dict, a) -> str:
              + (f"; at {a.horizons[-1]} days: p = {pv(S.loc[a.horizons[-1], 'p_boot M1 vs M0'])}." if len(a.horizons) > 1 else "."))
     if pol:
         pt = R["policy_test"]
-        L.append(f"- MAS stance ('{a.policy}' coding, dates fixed by MAS statements, not by these data): anchor moves "
+        L.append(f"- MAS stance ('{a.policy}' coding, dates from MAS statements): anchor moves "
                  f"{pt.loc['no_break', 'beta2_policy_pp']:.2f} pp per action, bootstrap p = {pv(pt.loc['no_break', 'p_boot'])}; "
                  f"with the data-chosen break as well: {pt.loc['break', 'beta2_policy_pp']:.2f} pp, p = {pv(pt.loc['break', 'p_boot'])}.")
         dm = df["m"].diff().fillna(0)
         chg = dm[dm != 0]
         L.append(f"- Read beta2 with care: the stance changes on {len(chg)} days only ("
-                 + ", ".join(f"{d:%b %Y} {v:+.0f}" for d, v in chg.items()) + "); the tightenings coincide with the Fed")
-        L.append("  hikes, so beta2 rests mostly on the 2025 easing. Verify every row of data/MAS_policy_statements.csv first.")
+                 + ", ".join(f"{d:%b %Y} {v:+.0f}" for d, v in chg.items()) + ").")
+        pl, rv = R["policy_placebo"]["p"], R["policy_rivals"]["F"]
+        L.append(f"  Placebo: real dates with every sign pattern fit as well in {pl['sign_patterns']:.0%} of cases; F of the stance "
+                 f"{rv['MAS stance']:.1f} vs linear trend {rv['linear trend']:.1f}, best single step "
+                 f"{rv[[k for k in rv.index if k.startswith('one step')]].max():.1f}.")
     else:
         L.append("- Headline the data support: no STABLE level anchor over the full window. A SOFR anchor appears only when a regime")
         L.append("  change is allowed (data-chosen date) or the sample starts later, and its slope then varies a lot.")
@@ -445,7 +457,7 @@ def format_backtest_report(R: dict, a) -> str:
         clus = c[c["verdict"] == "fail: clustering"]
         if len(clus):
             L.append(f"  {len(clus)} fail on clustering only: breaches come in runs, the model is slow to adapt to regime "
-                     "changes (constant variance in the window; a GARCH-filtered EVT is the next step).")
+                     "changes (normal / hs / evt assume a constant variance in the window; compare garch / cevt).")
 
     L.append(head("Head-to-head: quantile (tick) loss, Giacomini-White test (valid for nested models with a rolling window)"))
     L.append(f"{'h':<4}{'method':<8}{'tail':<6}{'level':<7}{'loss RW':<9}{'loss M0':<9}{'loss M1':<9}"

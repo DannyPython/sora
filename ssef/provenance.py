@@ -33,7 +33,8 @@ def run_info(df: pd.DataFrame, args: dict, extra: dict | None = None) -> dict:
     info = {
         "run_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "git_commit": _git_commit(),
-        "data_sha256": {p.name: _sha(p) for p in (loaders.SORA_CSV, loaders.SOFR_CSV, loaders.FX_CSV) if p.exists()},
+        "data_sha256": {p.name: _sha(p) for p in (loaders.SORA_CSV, loaders.SOFR_CSV, loaders.FX_CSV,
+                                                  *([loaders.POLICY_CSV] if "m" in df else [])) if p.exists()},
         "n_obs": len(df), "first_date": str(df.index[0].date()), "last_date": str(df.index[-1].date()),
         "args": args,
         "python": platform.python_version(), "numpy": np.__version__, "pandas": pd.__version__,

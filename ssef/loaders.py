@@ -106,7 +106,7 @@ def make_stance(policy: pd.DataFrame, dates: pd.DatetimeIndex, kind: str = "slop
     so far (kind 'slope': slope changes only; 'all': slope + re-centring). 0 = the stance before the first listed
     statement; only changes matter, the level is absorbed by the regression constant.
     strict=True : a statement counts from the next date on (as for SOFR: conservative);
-    strict=False: from its own date on (MAS publishes at 8am Singapore time, before that day's SORA transactions)."""
+    strict=False: from its own date on (only right if the statement came out before that day's SORA transactions)."""
     if kind not in STANCE_KINDS:
         raise ValueError(f"kind must be one of {sorted(STANCE_KINDS)}")
     dates = pd.DatetimeIndex(dates)

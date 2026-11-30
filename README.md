@@ -63,7 +63,8 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
 * Proposal 4.3.2 lets the anchor move with SOFR and exchange-rate pressure. The realised daily FX return z is mostly noise;
   MAS sets the exchange-rate path through the slope of the S$NEER band, so `--policy` adds that stance to the anchor:
   r* = alpha + beta1 SOFR + beta2 STANCE. STANCE = running sum of the MAS actions in `data/MAS_policy_statements.csv`
-  (`slope`: slope changes, the primary coding, chosen before looking at results; `all`: slope + re-centring).
+  (`slope`: slope changes, the primary coding; `all`: slope + re-centring). The coding was fixed before the stance was
+  estimated, but AFTER the 2025 break had been seen in these data: it is not pre-registered.
 * M0 drops the stance with SOFR and FX (H0: beta1 = beta2 = 0). `nested.policy_test` asks the narrower question: does the
   stance add anything once SOFR is in (bootstrap, null = M1 without the stance)?
 * No look-ahead: a statement counts from the day after it is published (`--sofr-lag same-day`: from its own day). The dates
@@ -72,8 +73,11 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
   origin (needs 20 rows on each side of the latest stance, `race.MIN_POLICY_OBS`).
 * Gates: Engle-Granger and Gregory-Hansen use SOFR only; with `--policy` the no-break gate is the ECM bootstrap test, which
   includes the stance as a level term.
-* **Every row of the policy file is marked `Verified = no`, and statements after Oct 2025 are missing**: `check_data.py` warns
-  until they are checked against the MAS Monetary Policy Statements.
+* With the stance BIC picks other lags (5, not 8), so M0 changes too: use `--p 8` to compare with the run without it.
+* **The bootstrap p of the stance (0.002) is not evidence that MAS policy is the driver.** Placebo checks
+  (`policy_placebo.csv`, `policy_rivals.csv`, `policy_leave_one_out.csv`): many made-up step series fit as well, and a linear
+  trend or one step in 2025 fits better. Treat the stance as an exploratory description.
+* Policy file: rows checked against MAS's list of past decisions (30 Nov 2026), Oct 2025 - Oct 2026 also against the statements.
 
 ## VaR backtest (`run_backtest.py`)
 
@@ -110,7 +114,9 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
 * Episode check: exceedance clusters, share in the densest 120 days, and the fit without that window. A large change in xi
   means the tail rests on one episode (the 2022-2023 tightening).
 * `--filter garch`: each model's residuals are divided by their own GARCH(1,1)-t volatility first (conditional EVT,
-  McNeil-Frey). It answers whether the heavy tail is heavy-tailed shocks or volatility clustering (the 2022 episode).
+  McNeil-Frey). It shows how much of the tail is volatility clustering. A fitted xi near 0 does NOT rule out fat-tailed
+  shocks: with ~128 exceedances a Student t with 5 df (true xi 0.2) gives xi <= 0.01 about a quarter of the time, and the
+  GARCH itself estimates about 5 df.
 * Not done: declustering (the GARCH filter is the alternative repair for dependent exceedances).
 
 ## Calendar effects (`run_m1.py`, `robust_calendar_*.csv`)
@@ -118,4 +124,5 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
 * Are SORA's big daily moves month-, quarter- or year-end liquidity effects? `calendar_moves` tabulates the moves by
   calendar position; `calendar_effects` refits the ECM with month-end / day-after-month-end dummies on the same sample.
 * Reported as a robustness check, not part of M1: the dummies change kappa / beta1 / beta2 by almost nothing and the daily
-  noise by < 0.1 bp, and most moves above 40 bp are not at month-ends (they cluster in late 2022, which the GARCH handles).
+  noise by < 0.1 bp, most moves above 40 bp are not at month-ends (they cluster in late 2022), and adding the dummies makes
+  the out-of-sample forecasts worse (`calendar_race`).

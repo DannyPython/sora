@@ -106,6 +106,14 @@ def test_garch_var_tracks_clustered_breaches_better_than_the_constant_one():
     assert (mt["loss_garch_bp"] < mt["loss_normal_bp"]).mean() >= 0.5
 
 
+def test_verdict_names_both_failures():
+    hits = np.zeros(400, int)
+    hits[100:140] = 1                                                 # far too many breaches AND all in one run
+    fc = pd.DataFrame({"date": pd.bdate_range("2020-01-01", periods=400), "h": 1, "model": "m0", "method": "normal",
+                       "tail": "up", "level": 0.95, "hit": hits})
+    assert bt.coverage_table(fc)["verdict"].iloc[0] == "fail: breach rate + clustering"
+
+
 # ------------------------------------------------------------------ density and EVT
 def test_garch_pit_only_at_one_day_and_inside_unit_interval():
     df = garch_ecm_frame(700, seed=8)
