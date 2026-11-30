@@ -15,6 +15,7 @@ python run_density.py         # predictive-density validation RW vs M0 vs M1 -> 
 python run_evt.py             # EVT tail validation of the M0 / M1 residuals  -> results/evt/ (about 1 min; --fast for 15 s)
 python run_evt.py --filter garch  # the same on GARCH(1,1)-t filtered residuals (conditional EVT) -> results/evt_garch/
 # run_backtest.py / run_density.py / run_evt.py also take --policy slope (M1 with the MAS stance)
+python run_horizons.py        # simulated-path VaR at 5 / 20 / 60 days and the 60-day average -> results/horizons/ (about 3 min)
 python run_validation.py      # size and power of the tests on simulated data -> results/validation/ (prints its own time estimate; --fast ~10 s)
 python check_data.py          # health check of the three data files (exit code 1 on any FAIL)
 python -m pytest              # all tests
@@ -40,6 +41,7 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
 | `ssef/density.py` | Predictive-density validation (Proposal 4.7): PIT of the VaR backtest's predictive distributions, KS, Berkowitz, bias / width / serial dependence / clustering, tail shares |
 | `ssef/evt.py` | EVT validation (Proposal 4.6): mean-excess plot, GPD fit by threshold with bootstrap KS, threshold rule, M0 vs M1 tail difference, episode concentration |
 | `ssef/garch.py` | GARCH(1,1) with Student-t errors for the residuals: fit, filter, one-day volatility forecast, simulator (used by the conditional VaR, PIT and EVT) |
+| `ssef/paths.py` | Day-by-day simulated paths of RW / M0 / M1 (Gaussian or GARCH-t) and the longer-horizon VaR test of `PLAN_HORIZONS.md` |
 | `ssef/fast_boot.py` | The bootstrap tests of `nested.py` with the same numbers (tested) about 5-7x faster: the B pseudo-samples are generated together |
 | `ssef/validate_tests.py` | Validation of the validation: size and power of the classical / HAC / bootstrap F tests, Engle-Granger, the ECM bootstrap gate and CUSUM on simulated data with known truth (spurious, M0, M0 + level shift, M1 with chosen beta1 and speed) |
 | `ssef/noise.py`, `ssef/simulate.py`, `ssef/robustness.py` | M1 noise checks, scenarios, sensitivity (lags, start date, window, month-end calendar effects) |
@@ -48,7 +50,7 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
 | `run_m0.py`, `run_m1.py`, `run_backtest.py`, `run_density.py`, `run_evt.py`, `run_validation.py` | Reproducible drivers (`run_validation.py` is opt-in, slow) |
 | `updaters/`, `update_all.py` | Data refresh from MAS and the NY Fed (see `data/README.md`) |
 | `data/` | The three daily series, the MAS policy statements, and their data dictionary (`data/README.md`) |
-| `tests/` | `test_m0.py`, `test_m1.py`, `test_policy.py`, `test_garch.py`, `test_backtest.py`, `test_density.py`, `test_evt.py`, `test_fast_boot.py`, `test_validate_tests.py`, `test_run_validation.py`, `test_data.py` |
+| `tests/` | `test_m0.py`, `test_m1.py`, `test_policy.py`, `test_garch.py`, `test_paths.py`, `test_backtest.py`, `test_density.py`, `test_evt.py`, `test_fast_boot.py`, `test_validate_tests.py`, `test_run_validation.py`, `test_data.py` |
 | `README_M1.md` | M1 notes and open decisions |
 
 ## Conventions
@@ -93,6 +95,19 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
   (McNeil-Frey conditional EVT). The GARCH is re-estimated every 20 origins (`--refit`), filtered daily, window data only.
   `backtest_conditional_vs_unconditional.csv` tests whether they beat `normal` / `evt` on tick loss for the same model.
 * Not used at h > 1: the window then holds overlapping h-day residuals, for which a daily GARCH is not the right model.
+
+## Longer horizons (`run_horizons.py`, design fixed in `PLAN_HORIZONS.md`)
+
+* VaR of SORA 5 / 20 / 60 days ahead and of its 60-day average, from 5,000 simulated daily paths per origin.
+* Read BOTH tails. SORA fell from 3.77% to 1.72% over the test period, so at 60 days no model has more than a stray
+  up-tail breach and the primary (up-tail) loss mostly rewards a NARROW band. In the down tail the 95% line is crossed at 60 days on
+  about 21% (M0) and 35% (M1) of origins instead of 5%: M0 and M1 expect SORA to stay too high. RW is crossed on 0%: too wide.
+* RW is too wide because daily SORA moves partly reverse: the variance of SORA's 60-day change is about a fifth of
+  that of a random walk with the same daily moves. The plain RW ignores this; M0 and M1 carry 8 lags. So "M0 / M1 beat RW" in the up tail is not
+  evidence for a fixed or SOFR-driven mean (exploratory: RW with the same 8 lags has the lowest down-tail loss at all four
+  targets and, unlike M0 / M1, a 60-day RMSE no worse than RW).
+* The p-values of the primary table are too optimistic beyond 5 days: the loss differences stay correlated beyond the
+  overlap (up to 0.8 at 20 days), which the reference distribution of the plan does not include.
 
 ## Density validation (`run_density.py`)
 
