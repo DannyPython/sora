@@ -8,7 +8,7 @@ EVT, VaR backtests, density checks and the M0 report are described in the main R
     pip install -r requirements.txt
     python run_m1.py            # full report, about 30 seconds, writes results/m1/
     python run_m1.py --fast     # fewer bootstrap draws, about 8 seconds
-    python -m pytest            # all tests, about a minute
+    python -m pytest            # all tests, about 5 minutes
 
 Useful options: `--p 2` (fix the dr lags; default is the BIC choice), `--no-fx`, `--sofr-lag same-day`,
 `--break-date 2025-04-14` (override the Gregory-Hansen date), `--policy slope` (MAS policy stance in the anchor, see the
@@ -26,7 +26,7 @@ main README), `--B 999`, `--window 500`, `--horizons 1 20 60`.
 | `ssef/race.py` | Random walk vs M0 vs M1, h = 1/20/60, Clark-West with bootstrap p-values |
 | `ssef/noise.py` | Noise diagnostics, standardised residuals, Gaussian/bootstrap draws |
 | `ssef/simulate.py` | Scenario simulation (hold / up / down SOFR) |
-| `ssef/robustness.py` | Lag grid, start-date sensitivity, race window grid |
+| `ssef/robustness.py` | Lag grid, start-date sensitivity, race window grid, stance placebo / rival checks, month-end calendar check |
 | `ssef/provenance.py` | Data hashes, versions, seeds, git commit -> `run_info.json` |
 | `run_m1.py` | Driver: plain-language report + tables in `results/m1/` |
 | `tests/test_m1.py`, `conftest.py` | Tests (OLS vs statsmodels, no look-ahead, recovery, size/power of the bootstrap tests, mutation-checked) |
@@ -49,6 +49,6 @@ main README), `--B 999`, `--window 500`, `--horizons 1 20 60`.
 * **Rotate the two MAS API keys that are in the git history** (the updaters no longer contain keys, but the old
   commits still do), then put the new ones in `.env`.
 * Anchor variable: adding forward points would make CIP hold by construction; settle with the mentor first. The MAS policy
-  stance (`--policy`) is the non-circular alternative: verify `data/MAS_policy_statements.csv` and ask the mentor whether a
-  -1/0/+1 coding of the (unpublished) slope is acceptable.
+  stance (`--policy`) was tried and fails its placebo checks (a linear trend or one 2025 step fits better, see the main
+  README): exploratory only, not the main M1.
 * Which MAS field is the SORA series (overnight vs compounded): `python updaters/update_sora.py --inspect`.
