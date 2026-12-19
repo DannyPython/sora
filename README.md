@@ -16,6 +16,7 @@ python run_evt.py             # EVT tail validation of the M0 / M1 residuals  ->
 python run_evt.py --filter garch  # the same on GARCH(1,1)-t filtered residuals (conditional EVT) -> results/evt_garch/
 # run_backtest.py / run_density.py / run_evt.py also take --policy slope (M1 with the MAS stance)
 python run_horizons.py        # simulated-path VaR at 5 / 20 / 60 days and the 60-day average -> results/horizons/ (about 3 min)
+python run_sreit.py           # S-REIT one-year interest-cost SCENARIOS from data/sreits.csv -> results/sreit/
 python run_validation.py      # size and power of the tests on simulated data -> results/validation/ (prints its own time estimate; --fast ~10 s)
 python check_data.py          # health check of the three data files (exit code 1 on any FAIL)
 python -m pytest              # all tests
@@ -42,6 +43,7 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
 | `ssef/evt.py` | EVT validation (Proposal 4.6): mean-excess plot, GPD fit by threshold with bootstrap KS, threshold rule, M0 vs M1 tail difference, episode concentration |
 | `ssef/garch.py` | GARCH(1,1) with Student-t errors for the residuals: fit, filter, one-day volatility forecast, simulator (used by the conditional VaR, PIT and EVT) |
 | `ssef/paths.py` | Day-by-day simulated paths of RW / M0 / M1 (Gaussian or GARCH-t) and the longer-horizon VaR test of `PLAN_HORIZONS.md` |
+| `ssef/sreit.py` | S-REIT step (Proposal 4.8, `PLAN_SREIT.md`): loan-rate change from simulated SORA paths, extra interest per REIT, check against each REIT's own +100 bp disclosure |
 | `ssef/fast_boot.py` | The bootstrap tests of `nested.py` with the same numbers (tested) about 5-7x faster: the B pseudo-samples are generated together |
 | `ssef/validate_tests.py` | Validation of the validation: size and power of the classical / HAC / bootstrap F tests, Engle-Granger, the ECM bootstrap gate and CUSUM on simulated data with known truth (spurious, M0, M0 + level shift, M1 with chosen beta1 and speed) |
 | `ssef/noise.py`, `ssef/simulate.py`, `ssef/robustness.py` | M1 noise checks, scenarios, sensitivity (lags, start date, window, month-end calendar effects) |
@@ -50,7 +52,7 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
 | `run_m0.py`, `run_m1.py`, `run_backtest.py`, `run_density.py`, `run_evt.py`, `run_validation.py` | Reproducible drivers (`run_validation.py` is opt-in, slow) |
 | `updaters/`, `update_all.py` | Data refresh from MAS and the NY Fed (see `data/README.md`) |
 | `data/` | The three daily series, the MAS policy statements, and their data dictionary (`data/README.md`) |
-| `tests/` | `test_m0.py`, `test_m1.py`, `test_policy.py`, `test_garch.py`, `test_paths.py`, `test_backtest.py`, `test_density.py`, `test_evt.py`, `test_fast_boot.py`, `test_validate_tests.py`, `test_run_validation.py`, `test_data.py` |
+| `tests/` | `test_m0.py`, `test_m1.py`, `test_policy.py`, `test_garch.py`, `test_paths.py`, `test_sreit.py`, `test_backtest.py`, `test_density.py`, `test_evt.py`, `test_fast_boot.py`, `test_validate_tests.py`, `test_run_validation.py`, `test_data.py` |
 | `README_M1.md` | M1 notes and open decisions |
 
 ## Conventions
@@ -108,6 +110,17 @@ Refreshing the data needs MAS API keys: copy `.env.example` to `.env`, fill it i
   targets and, unlike M0 / M1, a 60-day RMSE no worse than RW).
 * The p-values of the primary table are too optimistic beyond 5 days: the loss differences stay correlated beyond the
   overlap (up to 0.8 at 20 days), which the reference distribution of the plan does not include.
+
+## S-REIT scenarios (`run_sreit.py`, design fixed in `PLAN_SREIT.md`, data in `data/sreits.csv`)
+
+* Six SGX REITs, mostly Singapore property. Every figure comes from the REIT's own filing (document, page, basis in the CSV),
+  collected and checked by AI agents on 19 Dec 2026, NOT yet spot-checked by a person (`verified = agent`).
+* The SGD share of debt is not published by FCT, CICT or Suntec: it is ASSUMED equal to their Singapore share of assets /
+  income. Suntec's own +100 bp figure covers all borrowings (fixed too), and Alpha Integrated gives none, so they cannot be checked.
+* Check: our +100 bp cost matches the REITs' own disclosures within 0.2 pp of distributable income for the other four. This
+  tests the debt data and the formula, not the rate models.
+* One-year results are SCENARIOS: the random walk gives about four times the 95th-percentile rise of M0 / M1, and the
+  60-day test showed the random walk's bands far too wide and M0 / M1 biased high. Report the range between models.
 
 ## Density validation (`run_density.py`)
 
